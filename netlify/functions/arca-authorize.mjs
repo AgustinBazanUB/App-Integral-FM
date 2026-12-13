@@ -2,6 +2,7 @@ import { requireFirebaseAdmin } from "./_lib/firebaseAuth.mjs";
 import { authorizeInvoice, reconcileInvoice, recoverPreCaeInvoice, verifyAuthorizedInvoice } from "./_lib/arca/authorizer.mjs";
 import { arcaEnvironment } from "./_lib/arca/config.mjs";
 import { syncInvoiceToSale } from "./_lib/arca/invoicePersistence.mjs";
+import { syncAndDeliverInvoice } from "./_lib/ecommerce/invoiceDelivery.mjs";
 import { reviewFiscalInvoice } from "./_lib/arca/recoveryService.mjs";
 import { safeFiscalError } from "../../src/shared/fiscalRecovery.mjs";
 
@@ -42,8 +43,8 @@ export default async function handler(request) {
         invoiceId,
         env: process.env,
       });
-      await syncInvoiceToSale({ invoiceId, env: process.env });
-      return json({ ok: true, mode, result });
+      const { emailStatus } = await syncAndDeliverInvoice({ invoiceId, env: process.env });
+      return json({ ok: true, mode, result, emailStatus });
     }
 
     if (mode === "recover-pre-cae") {
@@ -60,8 +61,8 @@ export default async function handler(request) {
         invoiceId,
         env: process.env,
       });
-      await syncInvoiceToSale({ invoiceId, env: process.env });
-      return json({ ok: true, mode, result });
+      const { emailStatus } = await syncAndDeliverInvoice({ invoiceId, env: process.env });
+      return json({ ok: true, mode, result, emailStatus });
     }
 
     if (!["dry-run", "authorize"].includes(mode)) {
@@ -131,10 +132,11 @@ export default async function handler(request) {
           invoiceId,
           env: process.env,
         });
-        await syncInvoiceToSale({ invoiceId, env: process.env });
+        const { emailStatus } = await syncAndDeliverInvoice({ invoiceId, env: process.env });
         return json({
           ok: true,
           mode,
+          emailStatus,
           result: {
             ...result,
             postAuthorizationVerification: verification,

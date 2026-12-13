@@ -11,7 +11,7 @@ import {
   invoiceIdFor,
   invoiceIdForEnvironment,
 } from "./billing.mjs";
-import { arcaEnvironment } from "./config.mjs";
+import { arcaEnvironment, loadArcaPublicConfig } from "./config.mjs";
 import { ARCA_BILLING_VERSION } from "./billingVersion.mjs";
 import {buildAuthorizationPlan} from './authorizationPlan.mjs';
 
@@ -51,6 +51,10 @@ function invoicePathFor(invoiceId) {
 
 function fiscalScope(env = process.env) {
   const environment = arcaEnvironment(env).id;
+  if (environment === "production" && (env.CONTEXT === "production" || env.FIREBASE_PROJECT_ID === "app-integral-fm")) {
+    const { issuerCuit, pointOfSale } = loadArcaPublicConfig(env);
+    return { environment, issuerCuit, pointOfSale };
+  }
   const issuerCuit = String(env.ARCA_ISSUER_CUIT || "").replace(/\D/g, "") || null;
   const pointOfSale = Number(env.ARCA_POINT_OF_SALE || 0) || null;
   return { environment, issuerCuit, pointOfSale };
@@ -293,6 +297,7 @@ export async function ensurePendingInvoice({
 
   const saleSnapshot = await getDocument(salePathFor(sourceId), { env });
   const sale = saleSnapshot?.data || null;
+  if(sourceType === "ecommerce" && scope.environment === "production" && (sale?.testData || sale?.paymentEnvironment === "sandbox" || sale?.simulated || sale?.paymentStatus === "simulated_approved" || sale?.paymentProvider === "simulation")) throw Object.assign(new Error("Una venta de prueba sólo puede facturarse en homologación."),{code:"ecommerce-simulation-production-fiscal-denied",status:403});
   validateSaleForInvoice(sourceType, sourceId, sale);
   if (sale.paymentMethod === "none" || sale.items.some(item => item.gift === true)) {
     throw Object.assign(new Error("Las entregas bonificadas requieren revisión fiscal antes de emitir la factura."), {
@@ -306,6 +311,12 @@ export async function ensurePendingInvoice({
   const fiscalProducts = sourceType === "ecommerce"
     ? sale.items.map((item) => ({productId:item.productId, exists:true, name:item.name || "", arcaVatRate:item.arcaVatRate, arcaVatRateSource:"paid-sale", active:true, deleted:false}))
     : await loadFiscalProducts(items, { getDocument, env });
+  // Freight is a fiscal service line, never an inventory product or movement.
+  if(sourceType === "ecommerce" && Number(sale.shippingAmount)>0) {
+    if(![0,10.5,21,27].includes(sale.shippingVatRate)) throw Object.assign(new Error("Falta el IVA del envío."),{code:"ecommerce-shipping-vat-required",status:409});
+    items.push({productId:"ecommerce_shipping_service",name:"Servicio de envío",abbreviation:"",qty:1,unitPrice:Number(sale.shippingAmount),subtotal:Number(sale.shippingAmount)});
+    fiscalProducts.push({productId:"ecommerce_shipping_service",exists:true,name:"Servicio de envío",arcaVatRate:sale.shippingVatRate,arcaVatRateSource:"paid-shipping",active:true,deleted:false});
+  }
   const readiness = fiscalReadiness(fiscalProducts);
   const timestamp = nowIso(now);
 
@@ -317,6 +328,8 @@ export async function ensurePendingInvoice({
     pointOfSaleSnapshot: scope.pointOfSale,
     sourceType,
     sourceId,
+    simulated: sale.simulated === true || sale.paymentProvider === "simulation" || sale.paymentEnvironment === "sandbox" || sale.testData === true,
+    paymentEnvironment: sale.paymentEnvironment || null,
     status: "pending",
     requestedAt: timestamp,
     requestedBy: requestedBy || null,
@@ -332,9 +345,9 @@ export async function ensurePendingInvoice({
       sellerName: sale.sellerName || null,
       sourceChannel: sale.sourceChannel || null,
       saleCreatedAt: sale.createdAt || null,
-      subtotal: Number(sale.subtotal || 0),
+      subtotal: Number(sale.subtotal || 0) + Number(sale.shippingAmount || 0),
       discountTotal: Number(sale.discountTotal || 0),
-      totalBeforeDiscounts: Number(sale.totalBeforeDiscounts ?? sale.subtotal ?? 0),
+      totalBeforeDiscounts: Number(sale.totalBeforeDiscounts ?? sale.subtotal ?? 0) + Number(sale.shippingAmount || 0),
       total: Number(sale.total || 0),
       totalItems: Number(sale.totalItems || 0),
       items,
@@ -345,6 +358,7 @@ export async function ensurePendingInvoice({
     productFiscalSnapshot: fiscalProducts,
     receiverSnapshot: receiver ? {
       ...(receiver.name ? { name: String(receiver.name).trim().slice(0, 200) } : {}),
+      ...(receiver.address ? { address: String(receiver.address).trim().slice(0, 300) } : {}),
       vatConditionId: Number(receiver.vatConditionId || 0) || null,
       documentType: Number(receiver.documentType || 0) || null,
       documentNumber: String(receiver.documentNumber || "").replace(/\D/g, "") || null,
@@ -502,6 +516,14 @@ export async function persistAuthorizationPlan({
   const timestamp = nowIso(now);
   const payload = {
     status: "authorizing",
+    // Keep only printable fields. Never persist credentials or other environment data.
+    ...(env.ARCA_ISSUER_CUIT && env.ARCA_ISSUER_LEGAL_NAME ? {
+      issuerSnapshot: Object.fromEntries([
+        "ARCA_ISSUER_CUIT", "ARCA_ISSUER_LEGAL_NAME", "ARCA_ISSUER_FISCAL_ADDRESS",
+        "ARCA_ISSUER_COMMERCIAL_ADDRESS", "ARCA_ISSUER_GROSS_INCOME",
+        "ARCA_ISSUER_ACTIVITY_START", "ARCA_ISSUER_VAT_CONDITION",
+      ].map(key => [key, String(env[key] || "").trim()])),
+    } : {}),
     updatedAt: timestamp,
     authorization: {
       pointOfSale: Number(pointOfSale),
@@ -743,10 +765,14 @@ export async function syncInvoiceToSale({
   runTransaction = adminRunTransaction,
 } = {}) {
   if (getDocument === adminGetDocument && patchDocument === adminPatchDocument) {
-    return runTransaction(async (transaction) => syncInvoiceToSale({ invoiceId, env, now,
-      getDocument: transaction.getDocument,
-      patchDocument: async (path, data, options) => transaction.commitDocuments([{ type: "update", path, data, currentUpdateTime: options.currentUpdateTime }]),
-    }), { env });
+    return runTransaction(async transaction => {
+      const operations=[];
+      const result=await syncInvoiceToSale({invoiceId,env,now,getDocument:transaction.getDocument,
+        patchDocument:async(path,data,options)=>{operations.push({type:"update",path,data,currentUpdateTime:options.currentUpdateTime});},
+      });
+      await transaction.commitDocuments(operations);
+      return result;
+    },{env});
   }
   if (!invoiceId) {
     const error = new Error("Falta identificar la solicitud fiscal.");
@@ -823,9 +849,20 @@ export async function syncInvoiceToSale({
     currentUpdateTime: saleDocument.updateTime,
   });
 
+  if(invoice.sourceType === "ecommerce" && saleDocument.data.orderId) {
+    const orderPath=`orders/${saleDocument.data.orderId}`, order=await getDocument(orderPath,{env});
+    if(order?.data.saleId !== sourceId) throw Object.assign(new Error("La factura no corresponde al pedido."),{code:"ecommerce-sale-link-conflict",status:409});
+    await patchDocument(orderPath,{invoiceId,invoiceStatus:fiscalInvoice.status,fiscalEnvironment:fiscalInvoice.environment,updatedAt:timestamp},{env,currentUpdateTime:order.updateTime});
+    if(order.data.shipmentId) {
+      const shipmentPath=`shipments/${order.data.shipmentId}`, shipment=await getDocument(shipmentPath,{env});
+      if(shipment?.data.saleId === sourceId) await patchDocument(shipmentPath,{invoiceId,invoiceStatus:fiscalInvoice.status,updatedAt:timestamp},{env,currentUpdateTime:shipment.updateTime});
+    }
+  }
+
   return {
     invoiceId,
     sourceId,
     fiscalInvoice,
+    ...(invoice.sourceType === "ecommerce" ? { orderId: saleDocument.data.orderId } : {}),
   };
 }

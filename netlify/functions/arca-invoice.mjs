@@ -6,6 +6,7 @@ import { requireFirebaseActiveProfile } from "./_lib/firebaseAuth.mjs";
 import { adminGetDocument, adminRunTransaction } from "./_lib/firestoreAdminRest.mjs";
 import { arcaEnvironment, productionAutoAuthorizeSources } from "./_lib/arca/config.mjs";
 import { authorizeInvoice, reconcileInvoice, verifyAuthorizedInvoice } from "./_lib/arca/authorizer.mjs";
+import { syncAndDeliverInvoice } from "./_lib/ecommerce/invoiceDelivery.mjs";
 import {
   canRequestInvoiceForSale,
   completePendingInvoice,
@@ -165,12 +166,13 @@ export default async function handler(request) {
         }
       }
 
-      await syncInvoiceToSale({
+      const { emailStatus } = await syncAndDeliverInvoice({
         invoiceId: result.invoiceId,
         env: process.env,
       });
 
       autoAuthorization = {
+        emailStatus,
         attempted: true,
         status: authorization?.status || "unknown",
         blocked: authorization?.blocked === true,
