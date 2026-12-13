@@ -47,6 +47,14 @@ function assertInvoiceEnvironment(invoice, env = process.env) {
     error.runtimeEnvironment = runtimeEnvironment;
     throw error;
   }
+  if (runtimeEnvironment === "production" && (env.CONTEXT === "production" || env.FIREBASE_PROJECT_ID === "app-integral-fm")) {
+    const { issuerCuit } = loadArcaPublicConfig(env, { requirePointOfSale: false });
+    if (String(invoice.issuerCuit || "").replace(/\D/g, "") !== issuerCuit) {
+      throw Object.assign(new Error("La solicitud fiscal pertenece a otro emisor o no identifica su CUIT."), {
+        code: "arca-invoice-scope-mismatch", status: 409,
+      });
+    }
+  }
   return storedEnvironment;
 }
 

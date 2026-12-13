@@ -1,10 +1,22 @@
 import { createHash } from "node:crypto";
 import { adminGetDocument } from "../firestoreAdminRest.mjs";
 import { buildInvoicePdf } from "../arca/invoicePdf.mjs";
+import { syncInvoiceToSale } from "../arca/invoicePersistence.mjs";
 import { sendInvoiceEmail } from "../arca/invoiceEmail.mjs";
 import { requestPaywayInvoice, webFiscalEnvironment } from "./paywayFiscalService.mjs";
 
 export function orderHasDocument(order, invoice) {
+  const billing = order?.billing;
+  const receiver = invoice?.authorization?.receiverDocument || invoice?.receiverSnapshot;
+  if (billing) {
+    const fiscal = billing.mode === "fiscal";
+    const type = fiscal ? 80 : Number(billing.documentNumber ? billing.documentType : 99);
+    const number = String(fiscal ? billing.cuit : billing.documentNumber || "0").replace(/\D/g, "");
+    if (!number || Number(receiver?.documentType) !== type || String(receiver?.documentNumber) !== number ||
+        (billing.requestedClass && invoice?.authorization?.voucherClass !== billing.requestedClass)) return false;
+  }
+  if (order?.paymentEnvironment === "production" && (!billing || order.paymentProvider !== "payway" ||
+      !order.total || invoice?.authorization?.fiscal?.total !== order.total)) return false;
   return Boolean(order?.saleId && order.paymentStatus === "approved" && order.sourceType === "ecommerce" &&
     ["sandbox", "production"].includes(order.paymentEnvironment) &&
     (order.paymentEnvironment === "sandbox" ||
@@ -18,16 +30,17 @@ export function orderHasDocument(order, invoice) {
 // Only the server can select the destination, invoice and idempotency key.
 export async function deliverOrderInvoice(orderId, {
   env = process.env, getDocument = adminGetDocument, issue = requestPaywayInvoice,
-  send = sendInvoiceEmail, render = buildInvoicePdf,
+  send = sendInvoiceEmail, render = buildInvoicePdf, existingInvoiceId = null,
 } = {}) {
   const path = `orders/${orderId}`;
   const order = (await getDocument(path, { env }))?.data;
-  const result = await issue({ orderId, order, env, getDocument });
+  const result = await issue({ orderId, order, env, getDocument, existingInvoiceId });
   if (!result.documentAvailable) return result;
   const current = (await getDocument(path, { env }))?.data;
   const invoiceId = current?.invoiceId;
   const invoice = invoiceId && (await getDocument(`invoices/${invoiceId}`, { env }))?.data;
-  if (!orderHasDocument(current, invoice) || current.saleId !== order.saleId) {
+  if (!orderHasDocument(current, invoice) || current.saleId !== order.saleId ||
+      (existingInvoiceId !== null && invoiceId !== existingInvoiceId)) {
     return { invoiceStatus: result.invoiceStatus, documentAvailable: false };
   }
   if (current.paymentEnvironment === "sandbox") return { ...result, emailStatus: "test" };
@@ -38,10 +51,33 @@ export async function deliverOrderInvoice(orderId, {
   }
   const requestId = createHash("sha256").update("web-invoice|" + invoiceId).digest("hex");
   try {
+    const sale = (await getDocument(`sales/${current.saleId}`, { env }))?.data;
+    if (sale?.status !== "active" || sale.fiscalCancellation || sale.orderId !== orderId ||
+        sale.fiscalInvoiceId !== invoiceId || sale.total !== current.total || sale.testData || sale.simulated) {
+      return { ...result, emailStatus: "withheld" };
+    }
     const { pdf, filename } = render({ invoice, env });
     await send({ invoiceId, invoice, pdf, filename, to: current.customer.email,
       requestId, uid: "ecommerce", env });
     return { ...result, emailStatus: "accepted" };
+  } catch {
+    return { ...result, emailStatus: "unconfirmed" };
+  }
+}
+
+// Called only after a Gestión authorization, verification or reconciliation.
+// SMTP runs outside the Firestore transaction, with the same key as checkout.
+export async function syncAndDeliverInvoice({ invoiceId, env = process.env }, {
+  sync = syncInvoiceToSale, deliver = deliverOrderInvoice,
+} = {}) {
+  const result = await sync({ invoiceId, env });
+  const fiscal = result.fiscalInvoice;
+  if (!result.orderId || fiscal?.sourceType !== "ecommerce" || fiscal.status !== "authorized" ||
+      fiscal.environment !== "production" || env.CONTEXT !== "production" ||
+      !fiscal.cae || fiscal.verificationMatched === false) return result;
+  try {
+    const delivery = await deliver(result.orderId, { env, existingInvoiceId: invoiceId });
+    return { ...result, emailStatus: delivery.emailStatus || "withheld" };
   } catch {
     return { ...result, emailStatus: "unconfirmed" };
   }

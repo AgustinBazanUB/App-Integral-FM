@@ -863,5 +863,6 @@ export async function syncInvoiceToSale({
     invoiceId,
     sourceId,
     fiscalInvoice,
+    ...(invoice.sourceType === "ecommerce" ? { orderId: saleDocument.data.orderId } : {}),
   };
 }

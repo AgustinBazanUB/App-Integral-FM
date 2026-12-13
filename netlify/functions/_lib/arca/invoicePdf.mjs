@@ -1,4 +1,5 @@
 import { buildArcaQrPayload, qrMatrix } from "./invoiceQr.mjs";
+import { ARCA_VAT_RATE_IDS } from "./billing.mjs";
 
 const PAGE_WIDTH = 595;
 const PAGE_HEIGHT = 842;
@@ -138,6 +139,46 @@ function receiverDocumentLabel(type, number) {
   return `${docType || "Documento"} · ${docNumber || "-"}`;
 }
 
+// Leave the voucher box (x=263) clear. Continuations use the entire left column.
+function issuerHeader(issuer) {
+  const fields = [
+    ["Razón social:", 101, issuer.legalName],
+    ["Dirección fiscal:", 111, issuer.fiscalAddress],
+    ["Dirección comercial:", 130, issuer.commercialAddress],
+  ].filter(([, , value]) => value);
+  for (const size of [8, 7.5, 7]) {
+    let y = 793;
+    let output = "";
+    for (const [label, left, value] of fields) {
+      output += commandText(39, y, 8, label, true);
+      let x = left;
+      let rest = cleanText(value).replace(/\s+/g, " ").trim();
+      while (rest) {
+        let width = 0;
+        let count = 0;
+        for (const char of rest) {
+          const em = /[ ilIj.,:;!'|]/.test(char) ? 0.32 : /[A-Z]/.test(char) && !/[MW]/.test(char) ? 0.79
+            : /[a-z0-9]/.test(char) && !/[mw]/.test(char) ? 0.58 : 1.02;
+          if (width + em * size > 256 - x) break;
+          width += em * size;
+          count++;
+        }
+        const space = rest.lastIndexOf(" ", count);
+        if (count < rest.length && space > 0) count = space;
+        output += commandText(x, y, size, rest.slice(0, count));
+        rest = rest.slice(count).trimStart();
+        x = 39;
+        y -= 10;
+      }
+      y -= 3;
+    }
+    if (y >= 704) return output;
+  }
+  throw Object.assign(new Error("Los datos del emisor exceden el espacio del encabezado del PDF."), {
+    code: "arca-pdf-issuer-address-too-long", status: 409,
+  });
+}
+
 function requiredIssuer(env = {}) {
   const issuer = {
     legalName: String(env.ARCA_ISSUER_LEGAL_NAME || "").trim(),
@@ -159,7 +200,7 @@ function requiredIssuer(env = {}) {
     error.missing = missing;
     throw error;
   }
-  return issuer;
+  return { ...issuer, header: issuerHeader(issuer) };
 }
 
 export function inspectInvoicePdfReadiness(env = {}) {
@@ -233,23 +274,7 @@ export function buildInvoicePdf({ invoice, env = {} } = {}) {
   stream += commandRect(263, 740, 69, 70);
   stream += commandText(285, 770, 34, voucherClass || "-", true);
   stream += commandText(275, 750, 9, `Código ${voucherCode}`);
-  stream += commandText(39, 790, 8, "Razón social:", true);
-  stream += commandText(101, 790, 8, issuer.legalName);
-  if (issuer.fiscalAddress) {
-    stream += commandText(39, 773, 8, "Dirección fiscal:", true);
-    stream += commandText(111, 773, 8, issuer.fiscalAddress);
-  }
-  stream += commandText(39, 755, 8, "Dirección comercial:", true);
-  const addressLines = wrap(issuer.commercialAddress, 28);
-  if (addressLines.length > 3) {
-    const error = new Error("El domicilio comercial excede el espacio disponible en el encabezado del PDF.");
-    error.code = "arca-pdf-issuer-address-too-long";
-    error.status = 409;
-    throw error;
-  }
-  addressLines.forEach((line, index) => {
-    stream += commandText(index ? 39 : 130, 755 - index * 13, 8, line);
-  });
+  stream += issuer.header;
   stream += commandText(39, 705, 8, "Condición de IVA:", true);
   stream += commandText(117, 705, 8, issuerVatLabel(issuer.vatCondition));
   stream += commandText(394, 790, invoice.documentKind === "credit_note" ? 10 : 12, documentTitle.toUpperCase(), true);
@@ -294,8 +319,8 @@ export function buildInvoicePdf({ invoice, env = {} } = {}) {
   });
   stream += commandText(39, 500, 9, "Cantidad", true);
   stream += commandText(100, 500, 9, "Detalle", true);
-  stream += commandText(362, 500, 9, "P. Unitario", true);
-  stream += commandText(477, 500, 9, "Subtotal", true);
+  stream += commandText(362, 500, 9, "P. unitario c/IVA", true);
+  stream += commandText(477, 500, 9, "Subtotal c/IVA", true);
   stream += commandLine(35, 489, 560, 489);
   let y = 470;
 
@@ -315,8 +340,8 @@ export function buildInvoicePdf({ invoice, env = {} } = {}) {
       stream += commandLine(35, 776, 560, 776);
       stream += commandText(39, 755, 9, "Cantidad", true);
       stream += commandText(100, 755, 9, "Detalle", true);
-      stream += commandText(362, 755, 9, "P. Unitario", true);
-      stream += commandText(477, 755, 9, "Subtotal", true);
+      stream += commandText(362, 755, 9, "P. unitario c/IVA", true);
+      stream += commandText(477, 755, 9, "Subtotal c/IVA", true);
       stream += commandLine(35, 744, 560, 744);
       y = 725;
     }
@@ -347,7 +372,7 @@ export function buildInvoicePdf({ invoice, env = {} } = {}) {
     y -= 22 + (labelLines.length - 1) * 12;
   }
 
-  if (y < 320) {
+  if (y < 365) {
     pushPage();
     stream += commandText(39, 790, 10, `${issuer.legalName} · ${documentTitle} ${voucherClass} ${auth.pointOfSale}-${auth.voucherNumber}`, true);
     stream += commandLine(35, 776, 560, 776);
@@ -365,8 +390,20 @@ export function buildInvoicePdf({ invoice, env = {} } = {}) {
   stream += commandText(354, y, 9, "Neto gravado:");
   stream += commandText(477, y, 9, `$ ${money(fiscal.net)}`);
   y -= 19;
-  stream += commandText(354, y, 9, "IVA:");
-  stream += commandText(477, y, 9, `$ ${money(fiscal.vat)}`);
+  const rates = voucherClass === "A" && Array.isArray(fiscal.vatBreakdown)
+    ? fiscal.vatBreakdown.map(row => ({
+        ...row, rate: Object.keys(ARCA_VAT_RATE_IDS).find(rate => ARCA_VAT_RATE_IDS[rate] === Number(row.id)),
+      })) : [];
+  if (rates.length && rates.every(row => row.rate != null)) {
+    for (const [index, row] of rates.entries()) {
+      if (index) y -= 14;
+      stream += commandText(354, y, 8, `IVA ${row.rate.replace(".", ",")}% s/ $ ${money(row.base)}`);
+      stream += commandText(477, y, 9, `$ ${money(row.amount)}`);
+    }
+  } else {
+    stream += commandText(354, y, 9, "IVA:");
+    stream += commandText(477, y, 9, `$ ${money(fiscal.vat)}`);
+  }
   y -= 25;
   stream += commandText(354, y, 11, "Total:", true);
   stream += commandText(477, y, 11, `$ ${money(fiscal.total ?? sale.total)}`, true);

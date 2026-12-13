@@ -1,6 +1,7 @@
 import { authorizeInvoice, reconcileInvoice, verifyAuthorizedInvoice } from "../arca/authorizer.mjs";
 import { arcaSafeStatus, loadArcaPublicConfig } from "../arca/config.mjs";
 import { invoiceEmailConfiguration } from "../arca/invoiceEmail.mjs";
+import { inspectInvoicePdfReadiness } from "../arca/invoicePdf.mjs";
 import { configuredFirebaseProjectId, PRODUCTION_FIREBASE_PROJECT_ID } from "../firebaseProject.mjs";
 import { assertValidCuit } from "../arca/cuit.mjs";
 import { resolveVoucherType } from "../arca/authorizationPlan.mjs";
@@ -83,6 +84,8 @@ export async function previewPaywayBilling(cuit, {
 export function assertWebInvoiceReady(env) {
   const environment = webFiscalEnvironment(env);
   assertFiscalReady(env, { requireCae: true });
+  if (!inspectInvoicePdfReadiness(env).ready)
+    throw commerceError("ecommerce-fiscal-unavailable", "Revisá el encabezado del comprobante.", 503);
   loadArcaPublicConfig(env);
   resolveVoucherType({ issuerVatCondition: env.ARCA_ISSUER_VAT_CONDITION, receiverVatConditionId: 5 });
   if (environment === "production" && !invoiceEmailConfiguration(env).ready) {
@@ -107,6 +110,7 @@ export async function validatePaywayBilling(rawBilling, {
 export async function requestPaywayInvoice({
   orderId,
   order,
+  existingInvoiceId = null,
   env = process.env,
   checkReadiness = assertFiscalReady,
   getDocument = adminGetDocument,
@@ -137,14 +141,26 @@ export async function requestPaywayInvoice({
       throw commerceError("payway-evidence-required", "Falta confirmar el pago productivo.", 403);
     }
   }
-  checkReadiness(env, { requireCae: true });
-
   let invoiceId = order.invoiceId;
   let invoice = invoiceId ? (await getDocument(`invoices/${invoiceId}`, { env }))?.data : null;
   if (invoice && (invoice.fiscalEnvironment !== environment ||
-      invoice.sourceType !== "ecommerce" || invoice.sourceId !== order.saleId)) {
+      invoice.documentKind === "credit_note" || invoice.sourceType !== "ecommerce" || invoice.sourceId !== order.saleId ||
+      (production && String(invoice.issuerCuit) !== env.ARCA_ISSUER_CUIT.replace(/\D/g, "")))) {
     throw commerceError("ecommerce-sale-invoice-conflict", "La factura no corresponde al pedido.", 409);
   }
+  // A late confirmation in Gestión must never prepare or authorize a new voucher.
+  if (existingInvoiceId !== null) {
+    if (invoiceId !== existingInvoiceId || invoice?.status !== "authorized" || !invoice.authorization?.cae) {
+      return { invoiceStatus: invoice?.status, documentAvailable: false };
+    }
+    let matched = invoice.verification?.matched === true;
+    if (!matched && !invoice.verification?.checkedAt) {
+      matched = (await verify({ invoiceId, env })).matched === true;
+      await sync({ invoiceId, env });
+    }
+    return { invoiceStatus: "authorized", documentAvailable: matched };
+  }
+  checkReadiness(env, { requireCae: true });
   if (!invoice) {
     const prepared = await prepare({
       orderId,

@@ -15,6 +15,7 @@ Gestión y la tienda usan las mismas Functions fiscales. En producción la confi
 - Con CUIT fiscal, consultar el padrón y volver a validar la clase al preparar la factura. Si cambia la condición, revisar antes de emitir. Verificar la leyenda de monotributo y la transparencia fiscal cuando correspondan.
 - Usar pago confirmado, venta vinculada, una solicitud fiscal por venta, CAE y verificación. El PDF usa la fecha del comprobante. Un error fiscal posterior al cobro no justifica repetir el pago.
 - La entrega automática toma el correo del pedido. Ante un resultado SMTP incierto, comprobar el registro de envío antes de reenviar desde Gestión. La descarga privada requiere el acceso del pedido y una factura verificada de la misma venta. En homologación el comprobante se marca sin validez fiscal y no se envía por correo.
+- Si la autorización queda pendiente, usar la conciliación o verificación de Gestión. Cuando se confirme la factura web, se intenta la entrega con la misma clave de envío del checkout, incluso con el navegador del cliente cerrado. Las ventas anuladas o en anulación quedan excluidas del envío automático. La mera consulta de estado no emite ni manda correos.
 
 ## Revisión antes de publicar
 

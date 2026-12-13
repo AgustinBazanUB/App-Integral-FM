@@ -91,6 +91,23 @@ test("la factura A a monotributista incluye domicilio y leyenda de crédito fisc
   assert.match(pdf, /27\.618/);
 });
 
+test("el encabezado distribuye los textos largos sin invadir el código y discrimina las alícuotas de A", () => {
+  const env = { ...issuerEnv, ARCA_ISSUER_LEGAL_NAME: "EMPRESA DE MUESTRA SOCIEDAD ANONIMA",
+    ARCA_ISSUER_FISCAL_ADDRESS: "CALLE DE PRUEBA 1234, LOCALIDAD DE PRUEBA, MENDOZA" };
+  const receiver = { vatConditionId: 1, documentType: 80, documentNumber: "20123456786" };
+  const a = { ...invoice, receiverSnapshot: receiver, authorization: { ...invoice.authorization,
+    voucherClass: "A", voucherType: 1, receiverVatConditionId: 1, receiverDocument: receiver,
+    fiscal: { net: 900, vat: 100, total: 1000,
+      vatBreakdown: [{ id: 4, base: 847.62, amount: 89 }, { id: 5, base: 52.38, amount: 11 }] } } };
+  const pdf = buildInvoicePdf({ invoice: a, env }).pdf.toString("latin1");
+  assert.match(pdf, /EMPRESA DE MUESTRA\)/);
+  assert.match(pdf, /SOCIEDAD ANONIMA\)/);
+  assert.match(pdf, /LOCALIDAD DE PRUEBA, MENDOZA/);
+  assert.match(pdf, /IVA 10,5% s\/ \$ 847,62/);
+  assert.match(pdf, /IVA 21% s\/ \$ 52,38/);
+  assert.equal(inspectInvoicePdfReadiness({ ...env, ARCA_ISSUER_FISCAL_ADDRESS: "X".repeat(700) }).ready, false);
+});
+
 test("QR fiscal genera payload y matriz", () => {
   const qr = buildArcaQrPayload({
     issueDate: "2026-09-29",

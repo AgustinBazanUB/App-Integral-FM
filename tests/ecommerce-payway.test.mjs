@@ -12,7 +12,7 @@ import { ensurePendingInvoice, syncInvoiceToSale } from "../netlify/functions/_l
 import { prepareEcommerceInvoiceFiscal } from "../netlify/functions/_lib/ecommerce/fiscalService.mjs";
 import { previewPaywayBilling, requestPaywayInvoice, validatePaywayBilling } from "../netlify/functions/_lib/ecommerce/paywayFiscalService.mjs";
 import { reservedStockQuantity } from "../src/shared/stockReservations.mjs";
-import { deliverOrderInvoice, invoiceAfterPayment, orderHasDocument } from "../netlify/functions/_lib/ecommerce/invoiceDelivery.mjs";
+import { deliverOrderInvoice, invoiceAfterPayment, orderHasDocument, syncAndDeliverInvoice } from "../netlify/functions/_lib/ecommerce/invoiceDelivery.mjs";
 import { assertConsumerIdentification, normalizeBilling } from "../netlify/functions/_lib/ecommerce/channelService.mjs";
 
 const env = { CONTEXT: "deploy-preview", FIREBASE_PROJECT_ID: "app-integral-fm-pruebas", VITE_FIREBASE_PROJECT_ID: "app-integral-fm-pruebas",
@@ -327,6 +327,56 @@ test("si falta la configuración fiscal se detiene el pago antes de llamar a Pay
   assert.equal(s.charges(), 0);
 });
 
+test("la confirmación tardía en Gestión entrega sólo la factura vinculada después de sincronizar", async () => {
+  const args = { invoiceId: "invoice-1", env: { CONTEXT: "production" } };
+  const fiscal = { sourceType: "ecommerce", status: "authorized", environment: "production",
+    verificationMatched: true, cae: "12345678901234" };
+  const calls = [];
+  const sync = async () => {
+    calls.push("commit");
+    return { orderId: "order-1", fiscalInvoice: fiscal };
+  };
+  const deliver = async (orderId, options) => {
+    calls.push([orderId, options.existingInvoiceId]);
+    return { emailStatus: "accepted" };
+  };
+  assert.equal((await syncAndDeliverInvoice(args, { sync, deliver })).emailStatus, "accepted");
+  assert.deepEqual(calls, ["commit", ["order-1", "invoice-1"]]);
+  for (const change of [{ sourceType: "seller_sale" }, { status: "pending" }, { environment: "homologation" },
+    { verificationMatched: false }, { cae: null }]) {
+    await syncAndDeliverInvoice(args, {
+      sync: async () => ({ orderId: "order-1", fiscalInvoice: { ...fiscal, ...change } }), deliver,
+    });
+  }
+  assert.equal(calls.length, 2);
+  const failure = await syncAndDeliverInvoice(args, { sync, deliver: async () => { throw new Error("SMTP"); } });
+  assert.equal(failure.emailStatus, "unconfirmed");
+  assert.equal(failure.fiscalInvoice.status, "authorized");
+});
+
+test("una confirmación tardía nunca prepara ni autoriza otra factura", async () => {
+  const s = await setup();
+  const paid = await s.process();
+  const order = { ...s.db.documents.get("orders/" + paid.order.id), invoiceId: "existing" };
+  const invoice = { sourceId: order.saleId, sourceType: "ecommerce", fiscalEnvironment: "homologation",
+    status: "authorized", authorization: { cae: "12345678901234" } };
+  const events = [];
+  const options = {
+    env: fiscalEnv, order, orderId: paid.order.id, existingInvoiceId: "existing",
+    getDocument: async () => ({ data: invoice }),
+    verify: async () => { events.push("verify"); return { matched: true }; },
+    sync: async () => { events.push("sync"); },
+    prepare: () => assert.fail("No preparar"), authorize: () => assert.fail("No autorizar"),
+  };
+  assert.equal((await requestPaywayInvoice(options)).documentAvailable, true);
+  assert.equal((await requestPaywayInvoice({ ...options, existingInvoiceId: "another" })).documentAvailable, false);
+  invoice.verification = { checkedAt: "2026-06-01", matched: false };
+  assert.equal((await requestPaywayInvoice(options)).documentAvailable, false);
+  invoice.status = "pending";
+  assert.equal((await requestPaywayInvoice(options)).documentAvailable, false);
+  assert.deepEqual(events, ["verify", "sync"]);
+});
+
 test("un error fiscal posterior al pago permite reintentar sin perder la aprobación", async () => {
   const paid = await (await setup()).process();
   const fail = async () => { throw new Error("ARCA no responde"); };
@@ -372,7 +422,7 @@ for (const [billing, voucherClass] of [[{ mode: "consumer_final" }, "B"],
         const invoice = s.db.documents.get(path);
         assert.equal(invoice.fiscalEnvironment, "homologation");
         assert.equal(invoice.receiverSnapshot.documentNumber, billing.cuit || billing.documentNumber || "0");
-        await s.patchDocument(path, { status: "authorized", authorization: { cae: "12345678901234" } });
+        await s.patchDocument(path, { status: "authorized", authorization: { cae: "12345678901234", voucherClass } });
         return { status: "authorized" };
       },
       verify: async ({ invoiceId }) => {
@@ -399,6 +449,7 @@ for (const [billing, voucherClass] of [[{ mode: "consumer_final" }, "B"],
     const invoice = rows(s.db, "invoices")[0];
     assert.equal(orderHasDocument(order, invoice), true);
     assert.equal(orderHasDocument(order, { ...invoice, sourceId: "otra-venta" }), false);
+    assert.equal(orderHasDocument(order, { ...invoice, receiverSnapshot: { documentType: 96, documentNumber: "87654321" } }), false);
     assert.equal(orderHasDocument(order, { ...invoice, verification: {} }), false);
     assert.equal(orderHasDocument(order, { ...invoice, fiscalEnvironment: "production" }), false);
     const delivery = await deliverOrderInvoice(paid.order.id, {
