@@ -5,6 +5,8 @@ import { Link } from "../router";
 import PageMeta from "../components/PageMeta";
 import PaywayPaymentForm, { paywayRequest } from "../components/PaywayPaymentForm";
 import PaywayInvoiceAction from "../components/PaywayInvoiceAction";
+import { consumerThreshold, validConsumerDocument } from "../shared/consumerInvoice.mjs";
+import { normalizeInvoiceEmail } from "../shared/invoiceDelivery.mjs";
 import DeliveryAddressPicker from "../components/DeliveryAddressPicker";
 import { useCart } from "../context/CartContext";
 import { useCommerceCatalog } from "../context/CommerceCatalogContext";
@@ -184,9 +186,11 @@ export default function CheckoutPage() {
   }, [lookupCuit, fiscalRetry]);
   const currentFiscalLookup = lookupCuit && fiscalLookup?.cuit === lookupCuit ? fiscalLookup : null;
   const fiscalBilling = currentFiscalLookup?.billing;
-  const canBill = draft.billingMode === "consumer_final" || (lookupCuit && currentFiscalLookup
-    && !currentFiscalLookup.loading && currentFiscalLookup.code !== "ecommerce-invoice-a-unavailable"
-    && draft.billingName.trim() && draft.billingAddress.trim());
+  const needsDocument = knownSubtotal + (shippingAmount ?? 0) >= consumerThreshold(config.consumerIdThreshold);
+  const validDocument = validConsumerDocument(draft.consumerDocType, draft.consumerDocNumber);
+  const canBill = draft.billingMode === "consumer_final"
+    ? validDocument || (!needsDocument && !draft.consumerDocNumber.trim())
+    : fiscalBilling?.voucherClass && draft.billingName.trim() && draft.billingAddress.trim();
   const suggestedAddress = (draft.deliveryMethod === "delivery" && delivery?.address)
     || (fiscalBilling && draft.billingAddress === fiscalAddressText(fiscalBilling.address) ? fiscalBilling.address : undefined);
   const isApartment = draft.residenceType === "apartment";
@@ -214,7 +218,9 @@ export default function CheckoutPage() {
     const nextErrors = {};
     if (step === 0) {
       if (!draft.fullName.trim()) nextErrors.fullName = "Ingresá tu nombre.";
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(draft.email)) {
+      try {
+        normalizeInvoiceEmail(draft.email);
+      } catch {
         nextErrors.email = "Ingresá un email válido.";
       }
       if (!isValidCustomerPhone(draft.phone)) {
@@ -334,10 +340,10 @@ export default function CheckoutPage() {
         ...(holdActive ? { checkoutReservation: true } : {}),
         billing: {
           mode: draft.billingMode,
-          cuit: draft.fiscalCuit,
-          name: draft.billingName,
-          address: draft.billingAddress,
-          ...(draft.billingMode === "fiscal" ? { requestedClass: "A" } : {}),
+          ...(draft.billingMode === "fiscal" ? {
+            cuit: draft.fiscalCuit, name: draft.billingName, address: draft.billingAddress,
+            requestedClass: fiscalBilling?.voucherClass,
+          } : { documentType: draft.consumerDocType, documentNumber: draft.consumerDocNumber }),
         },
         shipping: {
           method: draft.deliveryMethod,
@@ -369,6 +375,11 @@ export default function CheckoutPage() {
         clientTotal: knownSubtotal,
       });
     } catch (error) {
+      if (["ecommerce-consumer-identification", "ecommerce-billing-invalid", "ecommerce-invoice-class-changed",
+        "ecommerce-invoice-a-unavailable", "ecommerce-fiscal-unavailable"].includes(error.code)) {
+        setDraft(current => ({ ...current, checkoutStarted: false }));
+        setFiscalRetry(value => value + 1);
+      }
       if (["ecommerce-reservation-expired", "ecommerce-reservation-cart-changed"].includes(error.code)) {
         setDraft(current => ({ ...current, checkoutStarted: false, stockHold: current.stockHold ? { ...current.stockHold, expiresAt: 0 } : null }));
       }
@@ -503,8 +514,7 @@ export default function CheckoutPage() {
                 <Check size={34} aria-hidden="true" />
                 <h2>{orderResult.paymentStatus === "approved" ? "Pago aprobado. Tu pedido está confirmado." : "Pedido registrado."}</h2><Link className="button button--secondary" to="/mi-pedido">Consultar estado de mi pedido</Link>
                 <p><strong>{orderResult.id}</strong></p>
-                <p>Total recalculado por el backend: <strong>{formatMoney(orderResult.total)}</strong></p>
-                <p>Pago: <strong>{orderResult.paymentStatus}</strong></p>
+                <p>Total del pedido <strong>{formatMoney(orderResult.total)}</strong></p>
                 {orderResult.paymentReference && <p>Referencia Payway Sandbox: <strong>{orderResult.paymentReference}</strong></p>}
                 {orderResult.paymentStatus === "approved" && (
                   <PaywayInvoiceAction order={orderResult} accessToken={orderResult.accessToken} autoRequest
@@ -664,12 +674,29 @@ export default function CheckoutPage() {
                       <legend>¿Qué comprobante necesitás?</legend>
                       <label className="checkbox-label">
                         <input type="radio" name="billingMode" value="consumer_final" checked={draft.billingMode === "consumer_final"} onChange={updateField} />
-                        Consumidor final
+                        Consumidor final · Factura B
                       </label>
                       <label className="checkbox-label">
                         <input type="radio" name="billingMode" value="fiscal" checked={draft.billingMode === "fiscal"} onChange={updateField} />
-                        Factura A
+                        Factura con CUIT · A o B según ARCA
                       </label>
+                      {draft.billingMode === "consumer_final" && <div className="form-grid">
+                        <label className="field-label">Documento
+                          <select name="consumerDocType" value={draft.consumerDocType} onChange={updateField}>
+                            <option value="96">DNI</option><option value="80">CUIT</option>
+                            <option value="86">CUIL</option><option value="87">CDI</option>
+                          </select>
+                        </label>
+                        <label className="field-label">Número {needsDocument ? "(obligatorio)" : "(opcional)"}
+                          <input name="consumerDocNumber" inputMode="numeric" autoComplete="off" maxLength={13}
+                            required={needsDocument} value={draft.consumerDocNumber} onChange={updateField}
+                            aria-invalid={Boolean(draft.consumerDocNumber && !validDocument)} />
+                          {draft.consumerDocNumber && !validDocument && <span className="field-error">Revisá el número y el tipo de documento.</span>}
+                        </label>
+                        <p className="delivery-hint field-label--full">{needsDocument
+                          ? "Por el total del pedido necesitamos identificar al comprador."
+                          : "Si necesitás identificarte para una deducción de Ganancias, ingresá tu CUIT."}</p>
+                      </div>}
                       {draft.billingMode === "fiscal" && <div className="form-grid">
                         <label className="field-label field-label--full">CUIT
                           <input name="fiscalCuit" value={draft.fiscalCuit} onChange={updateField} inputMode="numeric" maxLength={13}
@@ -691,8 +718,9 @@ export default function CheckoutPage() {
                             <input name="billingAddress" value={draft.billingAddress} maxLength={300} onChange={updateField} />
                           </label>
                         </>}
-                        {fiscalBilling?.name && <p className="delivery-hint field-label--full" role="status">Datos fiscales recuperados de ARCA.</p>}
+                        {fiscalBilling && <p className="delivery-hint field-label--full" role="status">Corresponde Factura {fiscalBilling.voucherClass}. Revisá tus datos antes de pagar.</p>}
                       </div>}
+                      <p className="delivery-hint">Cuando ARCA autorice la factura, la enviaremos a <strong>{draft.email}</strong>. También podrás descargarla desde Mi pedido. En pruebas no se envían correos y el comprobante no tiene validez fiscal.</p>
                     </fieldset>
                     {hasCheckoutAttempt && <button className="delivery-retry" type="button" disabled={navigatingLocked}
                       onClick={() => changeStep(paymentStep)}>Editar datos de facturación</button>}

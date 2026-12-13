@@ -1,6 +1,7 @@
 import { adminGetDocument, adminListDocuments } from "../firestoreAdminRest.mjs";
 import { commerceError } from "./commerceDomain.mjs";
 import { assertValidCuit } from "../arca/cuit.mjs";
+import { consumerThreshold, validConsumerDocument } from "../../../../src/shared/consumerInvoice.mjs";
 import { isLocationActiveNow } from "../../../../src/modules/locations/domain/locations.js";
 import { availableStockAfterReservations } from "../../../../src/shared/stockReservations.mjs";
 import {
@@ -146,9 +147,23 @@ export async function resolveChannelOrigins(channel, {
     Number(originKey(right) === priority) - Number(originKey(left) === priority)
     || originKey(left).localeCompare(originKey(right)));
 }
+export function assertConsumerIdentification(billing, total, env) {
+  if (billing?.mode === "fiscal") return;
+  const required = total >= consumerThreshold(env.ARCA_CONSUMER_FINAL_ID_THRESHOLD);
+  if ((required || billing?.documentNumber) && !validConsumerDocument(billing?.documentType, billing?.documentNumber)) {
+    throw commerceError("ecommerce-consumer-identification", "Ingresá un documento válido para la factura.", 400);
+  }
+}
+
 export function normalizeBilling(raw = {}) {
-  if (!raw.mode || raw.mode === "consumer_final")
-    return { mode: "consumer_final", cuit: "" };
+  if (!raw.mode || raw.mode === "consumer_final") {
+    const billing = { mode: "consumer_final", cuit: "" };
+    const number = String(raw.documentNumber ?? "").trim();
+    if (!number) return billing;
+    if (!validConsumerDocument(raw.documentType, number))
+      throw commerceError("ecommerce-consumer-identification", "Revisá el documento de la factura.", 400);
+    return { ...billing, documentType: Number(raw.documentType), documentNumber: number.replaceAll("-", "") };
+  }
   if (raw.mode !== "fiscal")
     throw commerceError(
       "ecommerce-billing-invalid",
@@ -160,7 +175,7 @@ export function normalizeBilling(raw = {}) {
   return {
     mode: "fiscal",
     cuit, name, address,
-    ...(raw.requestedClass === "A" ? { requestedClass: "A" } : {}),
+    ...(["A", "B"].includes(raw.requestedClass) ? { requestedClass: raw.requestedClass } : {}),
   };
 }
 

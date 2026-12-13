@@ -11,7 +11,7 @@ import {
   invoiceIdFor,
   invoiceIdForEnvironment,
 } from "./billing.mjs";
-import { arcaEnvironment } from "./config.mjs";
+import { arcaEnvironment, loadArcaPublicConfig } from "./config.mjs";
 import { ARCA_BILLING_VERSION } from "./billingVersion.mjs";
 import {buildAuthorizationPlan} from './authorizationPlan.mjs';
 
@@ -51,6 +51,10 @@ function invoicePathFor(invoiceId) {
 
 function fiscalScope(env = process.env) {
   const environment = arcaEnvironment(env).id;
+  if (environment === "production" && (env.CONTEXT === "production" || env.FIREBASE_PROJECT_ID === "app-integral-fm")) {
+    const { issuerCuit, pointOfSale } = loadArcaPublicConfig(env);
+    return { environment, issuerCuit, pointOfSale };
+  }
   const issuerCuit = String(env.ARCA_ISSUER_CUIT || "").replace(/\D/g, "") || null;
   const pointOfSale = Number(env.ARCA_POINT_OF_SALE || 0) || null;
   return { environment, issuerCuit, pointOfSale };
@@ -512,6 +516,14 @@ export async function persistAuthorizationPlan({
   const timestamp = nowIso(now);
   const payload = {
     status: "authorizing",
+    // Keep only printable fields. Never persist credentials or other environment data.
+    ...(env.ARCA_ISSUER_CUIT && env.ARCA_ISSUER_LEGAL_NAME ? {
+      issuerSnapshot: Object.fromEntries([
+        "ARCA_ISSUER_CUIT", "ARCA_ISSUER_LEGAL_NAME", "ARCA_ISSUER_FISCAL_ADDRESS",
+        "ARCA_ISSUER_COMMERCIAL_ADDRESS", "ARCA_ISSUER_GROSS_INCOME",
+        "ARCA_ISSUER_ACTIVITY_START", "ARCA_ISSUER_VAT_CONDITION",
+      ].map(key => [key, String(env[key] || "").trim()])),
+    } : {}),
     updatedAt: timestamp,
     authorization: {
       pointOfSale: Number(pointOfSale),

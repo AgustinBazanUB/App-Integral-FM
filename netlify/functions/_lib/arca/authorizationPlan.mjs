@@ -1,4 +1,5 @@
 import { assertValidCuit } from "./cuit.mjs";
+import { consumerThreshold } from "../../../../src/shared/consumerInvoice.mjs";
 import { buildFiscalAmounts, assertSaleMatchesFiscalTotal } from "./billing.mjs";
 import { buildCreditNotePlan } from "./creditNotePlan.mjs";
 
@@ -92,17 +93,17 @@ function resolveReceiverDocument({
     return {
       documentType: 99,
       documentNumber: "0",
-      requiresIdentification: Number(total || 0) >= Number(consumerFinalIdThreshold),
+      requiresIdentification: Number(total || 0) >= consumerThreshold(consumerFinalIdThreshold),
     };
   }
 
-  if (!docType || !docNumber) {
+  if (!docType || !docNumber || docType === 99 || Number(docNumber) === 0) {
     const error = new Error("Falta el documento fiscal del receptor.");
     error.code = "arca-receiver-document-required";
     throw error;
   }
 
-  if ([80, 86].includes(docType)) assertValidCuit(docNumber, "CUIT/CUIL del receptor");
+  if ([80, 86, 87].includes(docType)) assertValidCuit(docNumber, "CUIT/CUIL/CDI del receptor");
   return { documentType: docType, documentNumber: docNumber };
 }
 

@@ -14,6 +14,7 @@ export function initialDraft() {
     accessToken: newRequestId().replaceAll("-", "") + newRequestId().replaceAll("-", ""),
     addressSearch: "", deliverySelection: null, residenceType: "house", floor: "", apartment: "", instructions: "", receiverName: "",
     billingMode: "consumer_final", billingName: "", billingAddress: "",
+    consumerDocType: "96", consumerDocNumber: "",
     fullName: "",
     email: "",
     phone: "",

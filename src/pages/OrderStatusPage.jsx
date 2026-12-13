@@ -139,7 +139,7 @@ export default function OrderStatusPage() {
                 Código de retiro: <strong>{order.pickupCode}</strong>
               </p>
             )}
-            {order.paymentStatus === "approved" && order.paymentEnvironment === "sandbox" ? (
+            {order.paymentStatus === "approved" && ["sandbox", "production"].includes(order.paymentEnvironment) ? (
               <PaywayInvoiceAction order={order} accessToken={access.accessToken} autoRequest
                 onUpdate={invoice => setOrder(current => ({ ...current, ...invoice }))} />
             ) : <p>Comprobante: {order.invoiceStatus}</p>}

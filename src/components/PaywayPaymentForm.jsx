@@ -85,6 +85,7 @@ export default function PaywayPaymentForm({
         setChecked(true);
         if (status.gateway.state !== "ready") return;
       }
+      if (!settings.payway.fiscalReady) return;
       await loadPaywaySdk();
       if (active) {
         sdkRef.current = paywayClient(settings.payway);
@@ -96,7 +97,7 @@ export default function PaywayPaymentForm({
 
   const displayed = order || estimate;
   const state = result?.gateway?.state;
-  const canPay = sdkReady && (orderId ? checked && state === "ready" : Boolean(prepareOrder));
+  const canPay = config?.fiscalReady && sdkReady && (orderId ? checked && state === "ready" : Boolean(prepareOrder));
   const finalFailure = ["rejected", "cancelled"].includes(result?.order?.paymentStatus);
   const run = async (mode) => {
     if (lock.current || (mode === "pay" && (!canPay || submitDisabled))) return;
@@ -166,7 +167,9 @@ export default function PaywayPaymentForm({
     </dl>}
     {config?.enabled === false && <p role="status">Payway está pendiente de habilitación en este entorno.</p>}
     {!canPay && busy && <p role="status">Consultando Payway…</p>}
-    {config?.enabled !== false && !canPay && !orderId && !error && !busy && <p role="status">Cargando el formulario de Payway…</p>}
+    {config?.enabled && !config.fiscalReady && (!orderId || state === "ready") &&
+      <p role="status">El pago está pausado mientras se habilita la facturación. No se realizó ningún cargo.</p>}
+    {(!config || (config.enabled && config.fiscalReady)) && !canPay && !orderId && !error && !busy && <p role="status">Cargando el formulario de Payway…</p>}
     {canPay && <form ref={form} onSubmit={event => { event.preventDefault(); run("pay"); }} autoComplete="off">
       <fieldset disabled={busy}>
         <legend>Visa o Mastercard · 1 cuota</legend>

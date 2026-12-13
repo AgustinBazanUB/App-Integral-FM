@@ -12,6 +12,7 @@ import {
   inspectInvoicePdfReadiness,
 } from "../netlify/functions/_lib/arca/invoicePdf.mjs";
 import { syncInvoiceToSale } from "../netlify/functions/_lib/arca/invoicePersistence.mjs";
+import { loadArcaPublicConfig } from "../netlify/functions/_lib/arca/config.mjs";
 
 const issuerEnv = {
   ARCA_ISSUER_CUIT: "20123456786",
@@ -62,6 +63,32 @@ for (const [voucherClass,voucherType] of [['A',3],['B',8]]) test(`PDF de nota de
   assert.equal(result.filename,`Nota_de_credito_${voucherClass}_00008-00000320.pdf`);
   const pdf=result.pdf.toString('latin1');
   assert.match(pdf,/NOTA DE CRÉDITO/);assert.match(pdf,new RegExp(`Factura asociada: ${voucherClass} 00008-00000012`));
+});
+
+test("el emisor de producción no puede reemplazarse con otro CUIT válido", () => {
+  assert.throws(() => loadArcaPublicConfig({ ...issuerEnv, ARCA_POINT_OF_SALE: "1",
+    CONTEXT: "production", ARCA_ENVIRONMENT: "production" }), { code: "arca-issuer-mismatch" });
+});
+
+test("el PDF conserva emisor y fecha de la solicitud fiscal tras un cambio de configuración", () => {
+  const env = { ...issuerEnv, ARCA_ISSUER_CUIT: "30712345671", ARCA_ISSUER_LEGAL_NAME: "Otra empresa" };
+  assert.throws(() => buildInvoicePdf({ invoice, env }), { code: "arca-pdf-issuer-mismatch" });
+  const saved = { ...invoice, issuerSnapshot: issuerEnv,
+    authorization: { ...invoice.authorization, requestSnapshot: { voucherDate: "20260928" } } };
+  const pdf = buildInvoicePdf({ invoice: saved, env }).pdf.toString("latin1");
+  assert.match(pdf, /28\/09\/2026/);
+  assert.match(pdf, /Flor Mia/);
+  assert.match(pdf, /A CONSUMIDOR FINAL/);
+  assert.doesNotMatch(pdf, /Otra empresa/);
+});
+
+test("la factura A a monotributista incluye domicilio y leyenda de crédito fiscal", () => {
+  const receiver = { vatConditionId: 6, documentType: 80, documentNumber: "20123456786", address: "Calle de prueba 123" };
+  const a = { ...invoice, receiverSnapshot: receiver, authorization: { ...invoice.authorization,
+    voucherClass: "A", voucherType: 1, receiverVatConditionId: 6, receiverDocument: receiver } };
+  const pdf = buildInvoicePdf({ invoice: a, env: issuerEnv }).pdf.toString("latin1");
+  assert.match(pdf, /Calle de prueba 123/);
+  assert.match(pdf, /27\.618/);
 });
 
 test("QR fiscal genera payload y matriz", () => {

@@ -1,4 +1,5 @@
 import { adminGetDocument, adminPatchDocument } from "../firestoreAdminRest.mjs";
+import { normalizeBilling } from "./channelService.mjs";
 import { arcaEnvironment } from "../arca/config.mjs";
 import { assertValidCuit } from "../arca/cuit.mjs";
 import { buildAuthorizationPlan, resolveVoucherType } from "../arca/authorizationPlan.mjs";
@@ -73,12 +74,15 @@ export async function resolveEcommerceReceiver({ cuit = "" } = {}, options = {})
 }
 
 export function assertRequestedInvoiceClass(billing, receiver, env = process.env) {
-  if (billing?.requestedClass !== "A") return;
+  if (!["A", "B"].includes(billing?.requestedClass)) return;
   const { voucherClass } = resolveVoucherType({
     issuerVatCondition: env.ARCA_ISSUER_VAT_CONDITION,
     receiverVatConditionId: receiver.vatConditionId,
   });
-  if (voucherClass !== "A") {
+  if (billing.requestedClass === "B" && voucherClass !== "B") {
+    throw commerceError("ecommerce-invoice-class-changed", "La clase del comprobante cambió.", 409);
+  }
+  if (billing.requestedClass === "A" && voucherClass !== "A") {
     throw commerceError("ecommerce-invoice-a-unavailable", "El CUIT ingresado no admite Factura A.", 409);
   }
 }
@@ -169,7 +173,16 @@ export async function prepareEcommerceInvoiceFiscal({
     inferReceiverFn,
   });
   assertRequestedInvoiceClass(order.billing, resolvedReceiver, env);
-  const receiver = { ...resolvedReceiver, ...(order.channelId && order.billing?.mode === "fiscal" ? {name:order.billing.name,address:order.billing.address} : {}) };
+  const receiver = { ...resolvedReceiver };
+  if (order.channelId && order.billing?.mode === "fiscal") {
+    receiver.name = order.billing.name;
+    receiver.address = order.billing.address;
+  } else if (order.channelId && order.billing?.documentNumber) {
+    const billing = normalizeBilling(order.billing);
+    receiver.documentType = billing.documentType;
+    receiver.documentNumber = billing.documentNumber;
+    receiver.anonymousConsumerFinal = false;
+  }
 
   const invoiceResult = await ensureInvoiceFn({
     sourceType: "ecommerce",

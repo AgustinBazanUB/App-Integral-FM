@@ -5,8 +5,9 @@ import { releaseUnconvertedCheckout } from "./checkoutReservation.mjs";
 import { confirmEcommercePayment } from "./paymentService.mjs";
 import { paywayConfig, paywayAmount, createPaywayGateway, verifiedPaywayReceipt, paywayRetailRisk } from "./paywayGateway.mjs";
 import { canAccessAdministration } from "../../../../src/gestion/permissions.js";
-import { loadWebChannel, orderReservationAllocations, originKey, originStockPath, resolveChannelOrigin, webStockAvailability } from "./channelService.mjs";
+import { assertConsumerIdentification, loadWebChannel, orderReservationAllocations, originKey, originStockPath, resolveChannelOrigin, webStockAvailability } from "./channelService.mjs";
 import { reservationPatch } from "../../../../src/shared/stockReservations.mjs";
+import { assertWebInvoiceReady } from "./paywayFiscalService.mjs";
 
 function denied() { return commerceError("ecommerce-order-access-denied", "El acceso privado al pedido no es válido.", 403); }
 
@@ -92,6 +93,7 @@ async function releaseCheckoutForEditing(body, { env, now, runTransaction }) {
 }
 
 export async function processPaywayPayment({ body, env = process.env, now = new Date(), runTransaction = adminRunTransaction,
+  checkFiscal = assertWebInvoiceReady,
   getDocument = adminGetDocument, gateway, confirm = confirmEcommercePayment, adminActor = null, clientIp = "" } = {}) {
   const config = paywayConfig(env);
   if (!body || !["pay", "reconcile", "edit"].includes(body.mode)) throw commerceError("payway-request-invalid", "Operación Payway inválida.", 400);
@@ -114,6 +116,8 @@ export async function processPaywayPayment({ body, env = process.env, now = new 
     let attempt = payment.gateway || null;
     if (attempt && attempt.siteId !== config.siteId) throw commerceError("payway-response-mismatch", "El sitio Payway cambió. Conciliá la operación anterior.", 409);
     if (!attempt && body.mode === "pay") {
+      assertConsumerIdentification(order.billing, order.total, env);
+      checkFiscal(env);
       if (order.status !== "pending_payment" || order.paymentStatus !== "pending" || !order.channelId
           || order.reservationStatus !== "active" || new Date(order.reservationExpiresAt) <= now)
         throw commerceError("ecommerce-reservation-expired", "El pedido no tiene una reserva vigente para pagar.", 409);

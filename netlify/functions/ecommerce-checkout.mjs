@@ -1,8 +1,7 @@
 import { createEcommerceOrder, releaseEcommerceCheckout, reserveEcommerceCheckout } from "./_lib/ecommerce/commerceService.mjs";
 import { publicEcommerceError } from "./_lib/ecommerce/publicError.mjs";
 import { publicCommerceBody, limitCommerceRequest } from "./_lib/ecommerce/publicRequests.mjs";
-import { previewPaywayBilling, validatePaywayInvoiceA } from "./_lib/ecommerce/paywayFiscalService.mjs";
-import { paywayConfig } from "./_lib/ecommerce/paywayGateway.mjs";
+import { previewPaywayBilling, validatePaywayBilling, webFiscalEnvironment } from "./_lib/ecommerce/paywayFiscalService.mjs";
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status,
@@ -20,7 +19,7 @@ export default async function handler(request, context = {}) {
   try {
     const body = await publicCommerceBody(request);
     if (body?.mode === "billing-preview") {
-      paywayConfig();
+      webFiscalEnvironment(process.env);
       await limitCommerceRequest(request, context, { scope: "billing-preview" });
       return json({ ok: true, billing: await previewPaywayBilling(body.cuit) });
     }
@@ -29,9 +28,9 @@ export default async function handler(request, context = {}) {
       const action = body.mode === "reserve" ? reserveEcommerceCheckout : releaseEcommerceCheckout;
       return json({ ok: true, ...await action({ body }) });
     }
-    if (body?.billing?.requestedClass === "A") paywayConfig();
+    if (body?.billing?.mode === "fiscal") webFiscalEnvironment(process.env);
     await limitCommerceRequest(request, context);
-    await validatePaywayInvoiceA(body?.billing);
+    await validatePaywayBilling(body?.billing);
     const result = await createEcommerceOrder({ body, env: process.env });
     return json({
       ok: true,

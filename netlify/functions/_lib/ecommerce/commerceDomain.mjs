@@ -1,4 +1,5 @@
 import { isValidCustomerPhone, normalizeCustomerPhone } from "../../../../src/gestion/customers/customerDomain.js";
+import { normalizeInvoiceEmail } from "../../../../src/shared/invoiceDelivery.mjs";
 const SUPPORTED_VAT_RATES = new Set([0, 10.5, 21, 27]);
 export const ECOMMERCE_SOURCE_TYPE = "ecommerce";
 export const ECOMMERCE_PAYMENT_STATUSES = Object.freeze([
@@ -149,10 +150,12 @@ export function currentStockQuantity(stock = {}) {
 
 export function normalizeCustomer(raw = {}) {
   const fullName = String(raw.fullName || "").trim().slice(0, 120);
-  const email = String(raw.email || "").trim().toLowerCase().slice(0, 180);
+  const email = String(raw.email || "").trim().toLowerCase();
   const phone = String(raw.phone || "").trim().slice(0, 60);
   if (!fullName) throw commerceError("ecommerce-customer-name-required", "Ingresá tu nombre y apellido.", 400);
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+  try {
+    normalizeInvoiceEmail(email);
+  } catch {
     throw commerceError("ecommerce-customer-email-invalid", "Ingresá un email válido.", 400);
   }
   if (!isValidCustomerPhone(phone) || /[^\d\s()+.-]/.test(phone)) {

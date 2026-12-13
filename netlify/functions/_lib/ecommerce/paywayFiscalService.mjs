@@ -1,6 +1,9 @@
 import { authorizeInvoice, reconcileInvoice, verifyAuthorizedInvoice } from "../arca/authorizer.mjs";
-import { arcaSafeStatus } from "../arca/config.mjs";
+import { arcaSafeStatus, loadArcaPublicConfig } from "../arca/config.mjs";
+import { invoiceEmailConfiguration } from "../arca/invoiceEmail.mjs";
+import { configuredFirebaseProjectId, PRODUCTION_FIREBASE_PROJECT_ID } from "../firebaseProject.mjs";
 import { assertValidCuit } from "../arca/cuit.mjs";
+import { resolveVoucherType } from "../arca/authorizationPlan.mjs";
 import { getTaxpayer } from "../arca/registry.mjs";
 import { syncInvoiceToSale } from "../arca/invoicePersistence.mjs";
 import { adminGetDocument } from "../firestoreAdminRest.mjs";
@@ -11,32 +14,62 @@ import {
   prepareEcommerceInvoiceFiscal,
   resolveEcommerceReceiver,
 } from "./fiscalService.mjs";
-import { paywayConfig } from "./paywayGateway.mjs";
+import { paywayAmount, paywayConfig } from "./paywayGateway.mjs";
 
-function assertHomologationReady(env, { requireCae = false } = {}) {
+export function webFiscalEnvironment(env) {
+  if (env.PAYWAY_ENVIRONMENT !== "production") {
+    paywayConfig(env);
+    return "homologation";
+  }
+  if (env.CONTEXT !== "production" || env.ARCA_ENVIRONMENT !== "production" ||
+      env.PAYWAY_ENABLED !== "true" || !env.PAYWAY_PRODUCTION_SITE_ID ||
+      env.FIREBASE_PROJECT_ID !== PRODUCTION_FIREBASE_PROJECT_ID ||
+      configuredFirebaseProjectId(env) !== PRODUCTION_FIREBASE_PROJECT_ID ||
+      env.VITE_PREVIEW_FIREBASE_PROJECT_ID) {
+    throw commerceError("payway-isolation-required", "Revisá el entorno de facturación.", 403);
+  }
+  loadArcaPublicConfig(env);
+  return "production";
+}
+
+function assertFiscalReady(env, { requireCae = false } = {}) {
   const status = arcaSafeStatus(env);
+  const production = status.environment === "production";
+  const canIssue = production
+    ? status.taSharedCacheConfigured && status.productionReadonlyEnabled && !status.productionCaeTargetSaleCode &&
+      status.productionCaeEnabled && status.productionAutoAuthorizeEnabled &&
+      status.productionInvoicePreparationEnabled && status.productionAutoAuthorizeSources.includes("ecommerce")
+    : status.caeHomologationEnabled;
   if (!status.issuerConfigured || !status.pointOfSaleConfigured ||
       !status.issuerVatConditionConfigured || !status.credentialsReady ||
-      (requireCae && !status.caeHomologationEnabled)) {
-    throw commerceError("ecommerce-arca-homologation-unavailable", "La configuración de ARCA homologación está incompleta.", 503);
+      (requireCae && (!canIssue || !status.invoicePdfIssuerReady || !(status.consumerFinalIdThreshold > 0)))) {
+    throw commerceError("ecommerce-fiscal-unavailable", "La configuración fiscal está incompleta.", 503);
   }
 }
 
 export async function previewPaywayBilling(cuit, {
   env = process.env,
-  checkReadiness = assertHomologationReady,
+  checkReadiness = assertFiscalReady,
   lookup = getTaxpayer,
 } = {}) {
-  paywayConfig(env);
+  webFiscalEnvironment(env);
   if (typeof cuit !== "string" || !/^\d{2}-?\d{8}-?\d$/.test(cuit.trim()))
     throw commerceError("ecommerce-receiver-cuit-invalid", "Ingresá un CUIT válido.", 400);
   const digits = assertValidCuit(cuit);
   checkReadiness(env);
-  const taxpayer = await lookup(digits, { env });
-  const receiver = await resolveEcommerceReceiver({ cuit: digits }, { env, getTaxpayerFn: async () => taxpayer });
-  assertRequestedInvoiceClass({ requestedClass: "A" }, receiver, env);
+  let taxpayer;
+  const receiver = await resolveEcommerceReceiver({ cuit: digits }, {
+    env, getTaxpayerFn: async (id, options) => {
+      taxpayer = await lookup(id, options);
+      return taxpayer;
+    },
+  });
+  const { voucherClass } = resolveVoucherType({
+    issuerVatCondition: env.ARCA_ISSUER_VAT_CONDITION, receiverVatConditionId: receiver.vatConditionId,
+  });
   const fiscal = taxpayer.fiscalAddress;
   return {
+    voucherClass,
     name: (taxpayer.businessName || [taxpayer.lastName, taxpayer.firstName].filter(Boolean).join(" ")).slice(0, 200),
     address: {
       street: fiscal?.address?.slice(0, 100) || "",
@@ -47,16 +80,27 @@ export async function previewPaywayBilling(cuit, {
   };
 }
 
-export async function validatePaywayInvoiceA(rawBilling, {
+export function assertWebInvoiceReady(env) {
+  const environment = webFiscalEnvironment(env);
+  assertFiscalReady(env, { requireCae: true });
+  loadArcaPublicConfig(env);
+  resolveVoucherType({ issuerVatCondition: env.ARCA_ISSUER_VAT_CONDITION, receiverVatConditionId: 5 });
+  if (environment === "production" && !invoiceEmailConfiguration(env).ready) {
+    throw commerceError("ecommerce-fiscal-unavailable", "Falta configurar la entrega de facturas.", 503);
+  }
+}
+
+export async function validatePaywayBilling(rawBilling, {
   env = process.env,
-  checkReadiness = assertHomologationReady,
+  checkReadiness = assertFiscalReady,
   resolveReceiver = resolveEcommerceReceiver,
 } = {}) {
-  if (rawBilling?.mode !== "fiscal" || rawBilling.requestedClass !== "A") return;
-  paywayConfig(env);
+  if (rawBilling?.mode !== "fiscal") return;
+  webFiscalEnvironment(env);
   const billing = normalizeBilling(rawBilling);
   checkReadiness(env);
   const receiver = await resolveReceiver({ cuit: billing.cuit }, { env });
+  resolveVoucherType({ issuerVatCondition: env.ARCA_ISSUER_VAT_CONDITION, receiverVatConditionId: receiver.vatConditionId });
   assertRequestedInvoiceClass(billing, receiver, env);
 }
 
@@ -64,7 +108,7 @@ export async function requestPaywayInvoice({
   orderId,
   order,
   env = process.env,
-  checkReadiness = assertHomologationReady,
+  checkReadiness = assertFiscalReady,
   getDocument = adminGetDocument,
   prepare = prepareEcommerceInvoiceFiscal,
   authorize = authorizeInvoice,
@@ -72,16 +116,32 @@ export async function requestPaywayInvoice({
   verify = verifyAuthorizedInvoice,
   sync = syncInvoiceToSale,
 } = {}) {
-  paywayConfig(env);
+  const environment = webFiscalEnvironment(env);
+  const production = environment === "production";
   if (order?.sourceType !== "ecommerce" || order.paymentProvider !== "payway" ||
-      order.paymentEnvironment !== "sandbox" || order.paymentStatus !== "approved" || !order.saleId) {
+      order.paymentEnvironment !== (production ? "production" : "sandbox") ||
+      order.paymentStatus !== "approved" || !order.saleId) {
     throw commerceError("ecommerce-payment-not-approved", "El pedido todavía no tiene un pago aprobado.", 409);
+  }
+  if (production) {
+    const payment = (await getDocument(`payments/${order.paymentId}`, { env }))?.data;
+    const receipt = payment?.gateway?.receipt;
+    if (order.testData || order.simulated || order.status !== "confirmed" || !payment ||
+        payment.testData || payment.simulated || payment.amount !== order.total || payment.currency !== "ARS" ||
+        payment?.orderId !== orderId || payment.saleId !== order.saleId || payment.status !== "approved" ||
+        payment.provider !== "payway" || payment.paymentEnvironment !== "production" ||
+        receipt?.verified !== true || receipt.environment !== "production" || receipt.status !== "approved" ||
+        receipt.siteId !== env.PAYWAY_PRODUCTION_SITE_ID || receipt.currency !== "ARS" ||
+        !receipt.providerId || receipt.providerId !== order.paymentReference ||
+        receipt.operationId !== payment.gateway.operationId || receipt.amount !== paywayAmount(order.total)) {
+      throw commerceError("payway-evidence-required", "Falta confirmar el pago productivo.", 403);
+    }
   }
   checkReadiness(env, { requireCae: true });
 
   let invoiceId = order.invoiceId;
   let invoice = invoiceId ? (await getDocument(`invoices/${invoiceId}`, { env }))?.data : null;
-  if (invoice && (invoice.fiscalEnvironment !== "homologation" ||
+  if (invoice && (invoice.fiscalEnvironment !== environment ||
       invoice.sourceType !== "ecommerce" || invoice.sourceId !== order.saleId)) {
     throw commerceError("ecommerce-sale-invoice-conflict", "La factura no corresponde al pedido.", 409);
   }
@@ -108,6 +168,7 @@ export async function requestPaywayInvoice({
       ...actions,
       issuerVatCondition: env.ARCA_ISSUER_VAT_CONDITION,
       allowCaeRequest: true,
+      automaticRequest: true,
     });
     invoiceStatus = result.status;
   }

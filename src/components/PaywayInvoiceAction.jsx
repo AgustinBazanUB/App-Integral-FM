@@ -41,20 +41,24 @@ export default function PaywayInvoiceAction({ order, accessToken, onUpdate, auto
   }, [accessToken, onUpdate, orderId]);
 
   useEffect(() => {
-    if (!autoRequest || !accessToken || order.paymentStatus !== "approved" || order.invoiceStatus !== "pending"
+    if (!autoRequest || order.invoiceRetry || !accessToken || order.paymentStatus !== "approved" || order.invoiceStatus !== "pending"
         || automaticOrder.current === orderId) return;
     automaticOrder.current = orderId;
     requestInvoice();
-  }, [accessToken, autoRequest, orderId, order.invoiceStatus, order.paymentStatus, requestInvoice]);
+  }, [accessToken, autoRequest, orderId, order.invoiceRetry, order.invoiceStatus, order.paymentStatus, requestInvoice]);
 
   return (
     <div className="integration-state">
       <p role="status">{statusMessages[order.invoiceStatus] || "Tu pedido está listo para facturar."}</p>
+      {order.documentAvailable && <p>Podés descargar el PDF en Mi pedido.</p>}
+      {order.emailStatus === "accepted" && <p>Enviamos la factura al correo de tu compra.</p>}
+      {order.emailStatus === "unconfirmed" && <p>El envío por correo sigue sin confirmar. Tu PDF está disponible en Mi pedido.</p>}
+      {order.emailStatus === "test" && <p>Comprobante de prueba sin validez fiscal. El correo está desactivado.</p>}
       {!order.documentAvailable && !["rejected", "error"].includes(order.invoiceStatus) && (
         <button type="button" className="button button--secondary" onClick={requestInvoice} disabled={busy || !accessToken}>
           {busy ? "Consultando ARCA…" : order.invoiceStatus === "reconciling" || order.invoiceStatus === "authorized"
-            ? "Verificar comprobante de prueba"
-            : "Solicitar comprobante de prueba"}
+            ? "Verificar comprobante"
+            : "Solicitar comprobante"}
         </button>
       )}
       {error && <p className="field-error" role="alert">{error}</p>}

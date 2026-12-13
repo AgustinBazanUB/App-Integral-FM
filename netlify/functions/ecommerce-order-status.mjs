@@ -7,8 +7,8 @@ import {
 } from "./_lib/ecommerce/publicRequests.mjs";
 import { commerceError } from "./_lib/ecommerce/commerceDomain.mjs";
 import { buildInvoicePdf } from "./_lib/arca/invoicePdf.mjs";
-import { requestPaywayInvoice } from "./_lib/ecommerce/paywayFiscalService.mjs";
-import { paywayConfig } from "./_lib/ecommerce/paywayGateway.mjs";
+import { webFiscalEnvironment } from "./_lib/ecommerce/paywayFiscalService.mjs";
+import { deliverOrderInvoice, orderHasDocument } from "./_lib/ecommerce/invoiceDelivery.mjs";
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body), {
     status,
@@ -22,7 +22,7 @@ export default async function handler(request, context = {}) {
   if (request.method !== "POST") return json({ ok: false }, 405);
   try {
     const body = await publicCommerceBody(request);
-    if (body.mode === "invoice") paywayConfig();
+    if (body.mode === "invoice") webFiscalEnvironment(process.env);
     await limitCommerceRequest(request, context);
     if (
       !/^ecommerce_order_[A-Za-z0-9_-]{8,96}$/.test(body.orderId || "") ||
@@ -46,7 +46,7 @@ export default async function handler(request, context = {}) {
         403,
       );
     if (body.mode === "invoice") {
-      const invoice = await requestPaywayInvoice({ orderId: body.orderId, order });
+      const invoice = await deliverOrderInvoice(body.orderId);
       return json({ ok: true, invoice });
     }
     const shipment = order.shipmentId
@@ -55,10 +55,7 @@ export default async function handler(request, context = {}) {
     const invoice = order.invoiceId
       ? (await adminGetDocument(`invoices/${order.invoiceId}`))?.data
       : null;
-    const documentAvailable =
-      invoice?.sourceId === order.saleId &&
-      invoice.status === "authorized" &&
-      invoice.verification?.matched === true;
+    const documentAvailable = orderHasDocument(order, invoice);
     if (body.mode === "document") {
       if (!documentAvailable)
         throw commerceError(

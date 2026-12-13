@@ -2,7 +2,7 @@ import {
   channelShipping,
   deliveryAddressDetails,
   loadWebChannel,
-  normalizeBilling,
+  normalizeBilling, assertConsumerIdentification,
   originStockPath,
   resolveChannelOrigins,
   stockCollectionPath,
@@ -409,6 +409,7 @@ export async function createEcommerceOrder({
       promotions: promotionsByProductId, env, now,
     });
   }
+  assertConsumerIdentification(billing, prepared.total, env);
   const itemsWithAllocations = prepared.items.map(item => {
     const rows = sourceSnapshotsByProduct[item.productId] || [];
     const stockAllocations = checkoutHold
@@ -660,6 +661,7 @@ export async function loadEcommerceCatalog({
       deliveryEnabled: channel?.delivery?.enabled === true,
       deliveryAddressEnabled: channel?.delivery?.enabled === true && deliveryAddressEnabled(env),
       checkoutReserveEnabled: Boolean(channel),
+      consumerIdThreshold: Number(env.ARCA_CONSUMER_FINAL_ID_THRESHOLD) || null,
       pickup: channel?.pickup || null,
       deliveryRates: (channel?.delivery?.rates || []).filter(
         (rate) => rate.active !== false,

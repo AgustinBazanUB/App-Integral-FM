@@ -10,8 +10,10 @@ import { paywayConfig, paywayPublicConfig, paywayAmount, paywayRetailRisk, verif
 import { summarizeSales } from "../src/modules/locations/domain/saleFacts.js";
 import { ensurePendingInvoice, syncInvoiceToSale } from "../netlify/functions/_lib/arca/invoicePersistence.mjs";
 import { prepareEcommerceInvoiceFiscal } from "../netlify/functions/_lib/ecommerce/fiscalService.mjs";
-import { previewPaywayBilling, requestPaywayInvoice, validatePaywayInvoiceA } from "../netlify/functions/_lib/ecommerce/paywayFiscalService.mjs";
+import { previewPaywayBilling, requestPaywayInvoice, validatePaywayBilling } from "../netlify/functions/_lib/ecommerce/paywayFiscalService.mjs";
 import { reservedStockQuantity } from "../src/shared/stockReservations.mjs";
+import { deliverOrderInvoice, invoiceAfterPayment, orderHasDocument } from "../netlify/functions/_lib/ecommerce/invoiceDelivery.mjs";
+import { assertConsumerIdentification, normalizeBilling } from "../netlify/functions/_lib/ecommerce/channelService.mjs";
 
 const env = { CONTEXT: "deploy-preview", FIREBASE_PROJECT_ID: "app-integral-fm-pruebas", VITE_FIREBASE_PROJECT_ID: "app-integral-fm-pruebas",
   FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({ project_id: "app-integral-fm-pruebas", client_email: "synthetic@app-integral-fm-pruebas.iam.gserviceaccount.com", private_key: "synthetic-not-a-key" }),
@@ -34,7 +36,7 @@ async function setup(billing) {
   const gateway = { charge: async p => { charges++; payload = p; return receipt(p); }, find: async () => [{ id: 12345, site_transaction_id: payload.site_transaction_id }], info: async () => receipt(payload) };
   const confirm = args => db.runTransaction(tx => confirmEcommercePayment({ ...args, now, ...tx }));
   const request = { mode: "pay", orderId: result.order.id, accessToken, token: "synthetic_token_0000000001", bin: "516844", fingerprint: "synthetic_device_00000001", payerAddress: { street: "Calle QA 123", city: "CABA", provinceCode: "C", postalCode: "1000" } };
-  const process = (overrides={}) => processPaywayPayment({ body: request, env, now, runTransaction: db.runTransaction, getDocument, gateway, confirm, clientIp: "192.0.2.1", ...overrides });
+  const process = (overrides={}) => processPaywayPayment({ body: request, env, now, runTransaction: db.runTransaction, getDocument, gateway, confirm, clientIp: "192.0.2.1", checkFiscal: () => {}, ...overrides });
   const createDocument = (collection, id, data) => {
     const path = `${collection}/${id}`;
     return db.runTransaction(tx => tx.commitDocuments([{ type: "create", path, data }])).then(() => getDocument(path));
@@ -269,11 +271,11 @@ test("Factura A valida la condición fiscal del CUIT antes de reservar o cobrar"
       return { vatConditionId: 1 };
     },
   };
-  await validatePaywayInvoiceA(billingA, props);
-  await assert.rejects(() => validatePaywayInvoiceA(billingA, {
+  await validatePaywayBilling(billingA, props);
+  await assert.rejects(() => validatePaywayBilling(billingA, {
     ...props, resolveReceiver: async () => ({ vatConditionId: 5 }),
   }), { code: "ecommerce-invoice-a-unavailable" });
-  await assert.rejects(() => validatePaywayInvoiceA(billingA, {
+  await assert.rejects(() => validatePaywayBilling(billingA, {
     ...props, env: { ...fiscalEnv, CONTEXT: "production" },
   }), { code: "payway-isolation-required" });
 });
@@ -292,16 +294,51 @@ test("el autocompletado fiscal expone sólo nombre y domicilio de un CUIT apto e
     },
   };
   assert.deepEqual(await previewPaywayBilling(billingA.cuit, options), {
+    voucherClass: "A",
     name: "Empresa ficticia",
     address: { street: "Calle QA 321", city: "La Plata", province: "Buenos Aires", postalCode: "1900" },
   });
   await assert.rejects(() => previewPaywayBilling("12345678", options), { code: "ecommerce-receiver-cuit-invalid" });
+  const exempt = await previewPaywayBilling(billingA.cuit, {
+    ...options, lookup: async () => ({ ...profile, taxes: [{ description: "IVA EXENTO", status: "AC" }] }),
+  });
+  assert.equal(exempt.voucherClass, "B");
   await assert.rejects(() => previewPaywayBilling(billingA.cuit, {
     ...options, env: { ...fiscalEnv, ARCA_ENVIRONMENT: "production" },
   }), { code: "payway-isolation-required" });
 });
 
-for (const [billing, voucherClass] of [[{ mode: "consumer_final" }, "B"], [billingA, "A"]]) {
+test("se exige identificar al consumidor en el límite incluso si el entorno indica un importe mayor", () => {
+  const config = { ARCA_CONSUMER_FINAL_ID_THRESHOLD: "20000000" };
+  assertConsumerIdentification({}, 9999999.99, config);
+  assert.throws(() => assertConsumerIdentification({}, 10000000, config), { code: "ecommerce-consumer-identification" });
+  assert.throws(() => normalizeBilling({ documentType: 96, documentNumber: "00000000" }));
+  assert.throws(() => normalizeBilling({ documentType: 80, documentNumber: "20123456780" }));
+  for (const documentType of [80, 86, 87]) {
+    const billing = normalizeBilling({ documentType, documentNumber: "20-12345678-6" });
+    assert.equal(billing.documentNumber, "20123456786");
+    assertConsumerIdentification(billing, 10000000, config);
+  }
+});
+
+test("si falta la configuración fiscal se detiene el pago antes de llamar a Payway", async () => {
+  const s = await setup();
+  await assert.rejects(() => s.process({ checkFiscal: undefined }), { code: "ecommerce-fiscal-unavailable" });
+  assert.equal(s.charges(), 0);
+});
+
+test("un error fiscal posterior al pago permite reintentar sin perder la aprobación", async () => {
+  const paid = await (await setup()).process();
+  const fail = async () => { throw new Error("ARCA no responde"); };
+  const result = await invoiceAfterPayment(paid, fail);
+  assert.equal(result.order.invoiceRetry, true);
+  assert.equal(result.order.paymentStatus, "approved");
+  const pending = { order: { saleId: "s", paymentStatus: "pending" } };
+  assert.equal(await invoiceAfterPayment(pending, fail), pending);
+});
+
+for (const [billing, voucherClass] of [[{ mode: "consumer_final" }, "B"],
+  [{ mode: "consumer_final", documentType: 96, documentNumber: "12345678" }, "B"], [billingA, "A"]]) {
   test(`Payway Sandbox prepara Factura ${voucherClass} de la venta, verifica y reutiliza el comprobante`, async () => {
     const s = await setup(billing);
     const paid = await s.process();
@@ -334,8 +371,8 @@ for (const [billing, voucherClass] of [[{ mode: "consumer_final" }, "B"], [billi
         const path = `invoices/${invoiceId}`;
         const invoice = s.db.documents.get(path);
         assert.equal(invoice.fiscalEnvironment, "homologation");
-        assert.equal(invoice.receiverSnapshot.documentNumber, billing.cuit || "0");
-        await s.patchDocument(path, { status: "authorized" });
+        assert.equal(invoice.receiverSnapshot.documentNumber, billing.cuit || billing.documentNumber || "0");
+        await s.patchDocument(path, { status: "authorized", authorization: { cae: "12345678901234" } });
         return { status: "authorized" };
       },
       verify: async ({ invoiceId }) => {
@@ -358,5 +395,16 @@ for (const [billing, voucherClass] of [[{ mode: "consumer_final" }, "B"], [billi
     assert.equal(rows(s.db, "stockMovements").length, 0);
     assert.equal(rows(s.db, "invoices").length, 1);
     assert.equal(s.db.documents.get(orderPath).invoiceStatus, "authorized");
+    const order = s.db.documents.get(orderPath);
+    const invoice = rows(s.db, "invoices")[0];
+    assert.equal(orderHasDocument(order, invoice), true);
+    assert.equal(orderHasDocument(order, { ...invoice, sourceId: "otra-venta" }), false);
+    assert.equal(orderHasDocument(order, { ...invoice, verification: {} }), false);
+    assert.equal(orderHasDocument(order, { ...invoice, fiscalEnvironment: "production" }), false);
+    const delivery = await deliverOrderInvoice(paid.order.id, {
+      env: fiscalEnv, issue, getDocument: s.getDocument, send: () => assert.fail("No se envía en pruebas"),
+    });
+    assert.equal(delivery.emailStatus, "test");
+    assert.equal(authorizationCount, 1);
   });
 }

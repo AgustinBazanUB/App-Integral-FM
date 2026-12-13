@@ -1,6 +1,9 @@
 const CATALOG = Object.freeze({
   "ecommerce-receiver-cuit-invalid": { status: 400, message: "Ingresá un CUIT válido o dejalo vacío para Consumidor Final." },
   "ecommerce-invoice-a-unavailable": { status: 409, message: "La condición fiscal de ese CUIT no admite Factura A." },
+  "ecommerce-fiscal-unavailable": { status: 503, message: "La facturación está temporalmente fuera de servicio. Volvé a consultar desde Mi pedido." },
+  "ecommerce-invoice-class-changed": { status: 409, message: "Cambió la condición fiscal. Consultá el CUIT de nuevo antes de pagar." },
+  "ecommerce-consumer-identification": { status: 400, message: "Ingresá un documento válido para la factura de consumidor final." },
   "ecommerce-arca-homologation-unavailable": { status: 503, message: "ARCA homologación todavía no está configurada para esta prueba." },
   "ecommerce-invoice-receiver-conflict": { status: 409, message: "El receptor no coincide con la factura existente." },
   "arca-sale-invoice-conflict": { status: 409, message: "La venta ya tiene una asociación fiscal diferente." },

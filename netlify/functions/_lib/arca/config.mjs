@@ -1,4 +1,4 @@
-import { createPrivateKey, createPublicKey, X509Certificate } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, X509Certificate } from "node:crypto";
 import { assertValidCuit } from "./cuit.mjs";
 
 export const ARCA_ENVIRONMENTS = Object.freeze({
@@ -85,6 +85,9 @@ export function assertArcaNetworkAccessAllowed(env = process.env) {
 export function loadArcaPublicConfig(env = process.env, { requirePointOfSale = true } = {}) {
   const environment = arcaEnvironment(env);
   const issuerCuit = assertValidCuit(required("ARCA_ISSUER_CUIT", env), "CUIT del emisor");
+  if (environment.id === "production" && (env.CONTEXT === "production" || env.FIREBASE_PROJECT_ID === "app-integral-fm")) {
+    assertFlorMiaIssuer(issuerCuit);
+  }
   const result = {
     environment: environment.id,
     issuerCuit,
@@ -95,6 +98,18 @@ export function loadArcaPublicConfig(env = process.env, { requirePointOfSale = t
   };
   if (requirePointOfSale) result.pointOfSale = pointOfSale(required("ARCA_POINT_OF_SALE", env));
   return result;
+}
+
+// Both sales channels must use the same reviewed issuer. Its value lives in Netlify.
+export function assertFlorMiaIssuer(value) {
+  const cuit = assertValidCuit(value, "CUIT del emisor");
+  const fingerprint = createHash("sha256").update(cuit).digest("hex");
+  if (fingerprint !== "bc3010d09b112a3c4a9e1d900f5c488f99c016ce1a3ab05cffff03da2f373864") {
+    throw Object.assign(new Error("El CUIT emisor configurado no corresponde a Flor Mía."), {
+      code: "arca-issuer-mismatch", status: 409,
+    });
+  }
+  return cuit;
 }
 
 export function loadArcaSecrets(env = process.env) {
