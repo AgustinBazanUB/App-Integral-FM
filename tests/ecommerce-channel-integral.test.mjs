@@ -840,3 +840,48 @@ test("facturación del canal conserva nombre, domicilio y CUIT históricos e ign
 test("NODE_ENV=test nunca habilita simulación con transporte Firestore real hacia producción",async()=>{
   await assert.rejects(()=>confirmEcommercePayment({orderId:"ecommerce_order_production_guard",idempotencyKey:"production_guard",provider:"simulation",status:"approved",reference:"guard",actor:{role:"admin"},env:{NODE_ENV:"test",CONTEXT:"dev",ECOMMERCE_SIMULATED_PAYMENT_ENABLED:"true",FIREBASE_PROJECT_ID:"app-integral-fm",ARCA_ENVIRONMENT:"homologation"}}),error=>error.code === "ecommerce-simulation-isolation-required");
 });
+
+for (const mode of ["cancel", "return", "undelivered"]) {
+  test(`pedido web pagado: ${mode} no puede dejar una reserva sin salida`, async () => {
+    const db = setup();
+    const { order } = await checkout(db);
+    const paid = (await approve(db, order)).order;
+    const before = structuredClone(db.documents);
+
+    await assert.rejects(shipping(db, paid, mode, { reason: "Incidente de entrega QA" }),
+      /reserva pagada/i);
+    assert.deepEqual(db.documents, before);
+    assert.equal(balance(db).reserved, 2);
+
+    // La reserva sigue operativa. Una vez imputado el stock, se conserva
+    // el circuito de excepciones sin reversión comercial ni fiscal automática.
+    await shipping(db, paid, "approve", { originType: "location", originId: "valle" });
+    const stockAfterApproval = balance(db);
+    const sale = structuredClone(db.documents.get("sales/" + paid.saleId));
+    await shipping(db, paid, mode, { reason: "Incidente de entrega QA" });
+    assert.equal(db.documents.get("shipments/" + paid.shipmentId).status,
+      { cancel: "cancelado", return: "devuelto", undelivered: "no_entregado" }[mode]);
+    assert.deepEqual(balance(db), stockAfterApproval);
+    assert.equal(stockAfterApproval.reserved, 0);
+    assert.equal(rows(db, "stockMovements").length, 1);
+    assert.deepEqual(db.documents.get("sales/" + paid.saleId), sale);
+  });
+}
+
+test("una incidencia pausa la salida web hasta su resolución sin consumir otra reserva", async () => {
+  const db = setup();
+  const { order } = await checkout(db);
+  const paid = (await approve(db, order)).order;
+  const before = balance(db);
+  const origin = { originType: "location", originId: "valle" };
+  await shipping(db, paid, "incident", { reason: "Otro", note: "Revisar la entrega QA" });
+  await assert.rejects(shipping(db, paid, "approve", origin), /incidencia/);
+  assert.deepEqual(balance(db), before);
+  assert.equal(rows(db, "stockMovements").length, 0);
+  await shipping(db, paid, "resolve", { reason: "Entrega confirmada QA" });
+  await shipping(db, paid, "approve", origin);
+  assert.equal(balance(db).physical, before.physical - 2);
+  assert.equal(balance(db).sold, before.sold);
+  assert.equal(balance(db).reserved, 0);
+  assert.equal(rows(db, "stockMovements").length, 1);
+});

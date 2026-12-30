@@ -459,6 +459,7 @@ export async function shippingOperation({ body, session = null, runTransaction =
       const sale = (await transaction.getDocument(`sales/${shipment.saleId}`))?.data;
       assert(sale?.status === "active" && sale.stockCommitState === "pending", "La venta no está pendiente de stock.");
       if (awaitingWebOrigin) {
+        assert(!shipment.incident, "Resolvé la incidencia antes de confirmar la salida de la reserva pagada.");
         const actualOrigin = { type, id: originId, name: origin.name };
         const plan = await planDeferredWebStock({ transaction, shipment, sale, origin: actualOrigin, profile, env, now });
         operations.push(...plan.operations);
@@ -525,6 +526,8 @@ export async function shippingOperation({ body, session = null, runTransaction =
       for (const path of shipment.incident?.alertPaths || []) operations.push(update(path, { active: false, status: "resolved", resolvedBy: actor, updatedAt: now }));
     } else if (["cancel", "return", "undelivered"].includes(body.mode)) {
       requireEdit(); detail.reason = reason();
+      // Closing now would strand the paid hold and prevent both dispatch and retry.
+      assert(!awaitingWebOrigin, "El pedido tiene una reserva pagada pendiente de salida. Informá una incidencia y revisá el pedido antes de cerrar el envío.");
       await revokeCourierSession(`Envío ${body.mode}`);
       changes.status = { cancel: "cancelado", return: "devuelto", undelivered: "no_entregado" }[body.mode];
       changes.lastPosition = null; changes.trackingVersion = shipment.trackingVersion + 1;

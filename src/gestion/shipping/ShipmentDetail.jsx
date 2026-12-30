@@ -97,9 +97,11 @@ export function ShipmentContent({ shipment, profile, reload, internal = false, r
       ...(shipment.fulfillmentType !== "pickup" ? [{ key: "address", title: "Corregir dirección y verificar el punto", description: "Actualiza el domicilio y el marcador usado para el seguimiento.", label: "Revisar domicilio", run: () => open("address"), secondary: true }] : []),
       ...(["aprobado", "en_preparacion", "listo_retirar"].includes(shipment.status) ? [{ key: "assign", title: "Asignar preparadores", description: "Elige qué usuarios pueden preparar este pedido desde su panel.", label: "Asignar personal", run: () => open("assign"), secondary: true }] : []),
       ...(!shipment.incident ? [{ key: "incident", title: "Informar una incidencia", description: "Registra un problema y pausa las acciones de reparto.", label: "Informar incidencia", run: () => open("incident"), secondary: true }] : []),
-      { key: "undelivered", title: "Marcar como no entregado", description: "Registra que el intento de entrega no se completó.", label: "No entregado", run: () => open("undelivered"), secondary: true },
-      { key: "return", title: "Registrar devolución", description: "Deja constancia del paquete devuelto para su revisión.", label: "Registrar devolución", run: () => open("return"), secondary: true },
-      { key: "cancel", title: "Cancelar envío", description: "Cierra el envío con un motivo. No devuelve stock ni dinero.", label: "Cancelar envío", run: () => open("cancel"), secondary: true },
+      ...(!awaitingWebOrigin ? [
+        { key: "undelivered", title: "Marcar como no entregado", description: "Registra que el intento de entrega no se completó.", label: "No entregado", run: () => open("undelivered"), secondary: true },
+        { key: "return", title: "Registrar devolución", description: "Deja constancia del paquete devuelto para su revisión.", label: "Registrar devolución", run: () => open("return"), secondary: true },
+        { key: "cancel", title: "Cancelar envío", description: "Cierra el envío con un motivo. No devuelve stock ni dinero.", label: "Cancelar envío", run: () => open("cancel"), secondary: true },
+      ] : []),
     ] : []),
     ...(isEditor && shipment.incident ? [{ key: "resolve", title: "Resolver incidencia", description: "Cierra el problema y revisa el próximo paso del envío.", label: "Resolver incidencia", run: () => open("resolve"), secondary: true }] : []),
     ...(isEditor && shipment.status === "no_entregado" ? [{ key: "retry", title: "Reintentar entrega", description: "Confirma dónde está físicamente el paquete antes de habilitar otro recorrido.", label: "Preparar reintento", run: () => open("retry") }] : []),
@@ -123,10 +125,13 @@ export function ShipmentContent({ shipment, profile, reload, internal = false, r
     <div className="fm-shipping-detail-toolbar"><Badge tone={shipment.incident ? "error" : shipment.status === "entregado" ? "success" : "warning"}>{SHIPPING_STATES[shipment.status]}</Badge><span>{shipment.publicCode}</span><span>{shipment.saleCode}</span><a className="fm-button fm-button--secondary" href={`/e/${shipment.publicLookupId}`}>Abrir QR</a>
     {(isEditor || assigned) && shipment.stockCommitState === "committed" && <Button variant="secondary" icon="Printer" loading={busy} onClick={print}>Imprimir etiqueta</Button>}
     </div>
-    {awaitingWebOrigin && (mode === "approve" ? operationForm : (
+    {awaitingWebOrigin && (mode === "approve" && !shipment.incident ? operationForm : (
       <Panel title="Stock reservado · Origen pendiente"
-        action={canApprove && <Button onClick={() => open("approve")}>Elegir origen</Button>}>
+        action={canApprove && !shipment.incident && <Button onClick={() => open("approve")}>Elegir origen</Button>}>
         <p>El pedido está pagado. Las unidades están reservadas en el local de la tienda. Confirmá ese local para descontarlas una sola vez.</p>
+        {shipment.incident ? <p>Hay una incidencia abierta. Resolvela antes de confirmar la salida.</p> : isEditor && !internal && (
+          <p>Si el pedido no va a salir, informá una incidencia para revisar el pago y la reserva. Confirmá el origen solo si corresponde descontar las unidades.</p>
+        )}
       </Panel>
     ))}
     <LabelPreview url={preview} onClose={() => setPreview(null)} />
