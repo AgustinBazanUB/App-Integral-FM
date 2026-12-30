@@ -47,6 +47,14 @@ function assertInvoiceEnvironment(invoice, env = process.env) {
     error.runtimeEnvironment = runtimeEnvironment;
     throw error;
   }
+  if (runtimeEnvironment === "production" && (env.CONTEXT === "production" || env.FIREBASE_PROJECT_ID === "app-integral-fm")) {
+    const { issuerCuit } = loadArcaPublicConfig(env, { requirePointOfSale: false });
+    if (String(invoice.issuerCuit || "").replace(/\D/g, "") !== issuerCuit) {
+      throw Object.assign(new Error("La solicitud fiscal pertenece a otro emisor o no identifica su CUIT."), {
+        code: "arca-invoice-scope-mismatch", status: 409,
+      });
+    }
+  }
   return storedEnvironment;
 }
 
@@ -178,6 +186,7 @@ export async function authorizeInvoice({
   }
 
   assertInvoiceEnvironment(current.data, env);
+  if((current.data.simulated === true || current.data.paymentEnvironment === "sandbox" || current.data.testData === true) && arcaEnvironment(env).id === "production") throw Object.assign(new Error("Una venta de prueba no puede autorizarse en producción."),{code:"ecommerce-simulation-production-fiscal-denied",status:403});
 
   if (current.data?.status === "authorized") {
     return {
