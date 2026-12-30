@@ -1,3 +1,4 @@
+import { webInventory } from "../../../../src/shared/webInventory.mjs";
 import {
   channelShipping,
   deliveryAddressDetails,
@@ -131,6 +132,7 @@ async function configuredWebOrigins(channel, { env, getDocument, listDocuments, 
   if (channel) {
     return resolveChannelOrigins(channel, { env, getDocument, listDocuments, now });
   }
+  if (env.NETLIFY === "true" || ["production", "deploy-preview", "branch-deploy"].includes(env.CONTEXT)) return [];
   const locationId = ecommerceLocationId(env);
   if (!locationId) return [];
   const origin = { type: "location", id: locationId };
@@ -187,14 +189,9 @@ async function loadCheckoutProducts(requestedItems, channel, origins, { env, get
       available: webStockAvailability(sourceSnapshots[index]?.data, now, reservationOrderId),
     }));
     const preferredStock = webPricingStock(channel, sourceSnapshots.map((row) => row?.data));
-    let protectedUnits = Math.max(0, Number(setting?.data?.minimumRemainingStock) || 0);
-    if (!reservationOrderId) {
-      // Keep the protected balance in the channel's preferred origin first.
-      for (const row of sourceRows) {
-        const keepHere = Math.min(protectedUnits, row.available);
-        row.available -= keepHere;
-        protectedUnits -= keepHere;
-      }
+    if (channel) {
+      const row = sourceRows[0];
+      row.available = webInventory(row.snapshot?.data, setting?.data, now, reservationOrderId).available;
     }
     stocksById[item.productId] = {
       ...preferredStock,
@@ -574,7 +571,7 @@ export async function loadEcommerceCatalog({
   const channel = await loadWebChannel({ env, getDocument });
   const origins = await configuredWebOrigins(channel, { env, getDocument, listDocuments, now });
   const origin = origins[0] || null;
-  const locationId = origin?.id || (channel ? "" : ecommerceLocationId(env));
+  const locationId = origin?.id || "";
   const products = (await listDocuments("products", { env, pageSize: 500 }))
     .filter((product) => product.deleted !== true && product.active !== false)
     .sort((a, b) =>
@@ -622,21 +619,15 @@ export async function loadEcommerceCatalog({
   ]);
   const settingsById = Object.fromEntries(settingsRows.map((row) => [row.productId || row.id, row]));
   const promotionById = Object.fromEntries(promotionRows.map((row) => [row.productId || row.id, row]));
-  const stockRowsBySource = configuredOrigins.map((source, index) => ({
-    origin: source,
-    rows: new Map(stockRows[index].map((row) => [row.id, row])),
-  }));
+  const localStock = new Map(stockRows[0].map(row => [row.id, row]));
   const computedStocks = products.map((product) => {
     const settings = settingsById[product.id] || {};
-    const sources = stockRowsBySource.map(({ origin: source, rows }) => {
-      const stock = rows.get(product.id);
-      return { stock, available: webStockAvailability(stock, now) };
-    });
-    const preferred = webPricingStock(channel, sources.map((source) => source.stock));
+    const stock = localStock.get(product.id);
+    const preferred = webPricingStock(channel, [stock]);
     const pricingStock = {
       ...preferred,
       id: product.id,
-      currentStock: Math.max(0, sources.reduce((sum, row) => sum + row.available, 0) - Math.max(0, Number(settings.minimumRemainingStock) || 0)),
+      currentStock: webInventory(stock, settings, now).available,
     };
     return { pricingStock, settings, promotion: promotionById[product.id] || null };
   });
@@ -650,9 +641,7 @@ export async function loadEcommerceCatalog({
         : ["PICKUP_CONFIGURATION", "DELIVERY_PRICING"],
     location: {
       id: locationId,
-      name: configuredOrigins.length > 1
-        ? "Locales y depósitos configurados"
-        : locationSnapshot.data?.name || "Ecommerce",
+      name: locationSnapshot.data?.name || "Ecommerce",
     },
     config: {
       pickupEnabled: channel

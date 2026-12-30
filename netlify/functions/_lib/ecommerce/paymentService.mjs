@@ -1,3 +1,4 @@
+import { webInventory } from "../../../../src/shared/webInventory.mjs";
 import {
   loadWebChannel,
   orderReservationAllocations,
@@ -49,6 +50,7 @@ async function loadAuthoritativeInputs({
     ...new Set(requestedItems.map((item) => item.productId)),
   ];
   const physicalStocksByPath = {};
+  const settingsExist = new Set();
   const allocationsByProduct = {};
   const configuredSources = channel
     ? await resolveChannelOrigins(channel, { env, getDocument, listDocuments, now })
@@ -59,6 +61,7 @@ async function loadAuthoritativeInputs({
     const settingSnapshot = channel
       ? await getDocument(`ecommerceProductSettings/${productId}`, { env })
       : null;
+    if (settingSnapshot) settingsExist.add(productId);
     const promotionSnapshot = channel
       ? await getDocument(`ecommercePromotions/${productId}`, { env })
       : null;
@@ -86,13 +89,12 @@ async function loadAuthoritativeInputs({
     allocationsByProduct[productId] = allocationRows;
     const preferred = sourceRows.find((row) => row.preferred);
     const pricingStock = webPricingStock(channel, [preferred?.stock, ...sourceRows.map((row) => row.stock)]);
-    const floor = Math.max(0, Number(settingSnapshot?.data?.minimumRemainingStock) || 0);
+    const inventory = webInventory(preferred?.stock, settingSnapshot?.data, now, orderId);
     const available = sourceRows.reduce((sum, row) => sum + row.available, 0);
-    const reservedQuantity = stockCommitMode === "deferred" ? item.quantity : 0;
     const aggregateStock = {
       ...pricingStock,
       id: productId,
-      currentStock: Math.max(Math.min(available, reservedQuantity), available - floor),
+      currentStock: channel ? inventory.available : available,
     };
     return [
       productId,
@@ -114,6 +116,7 @@ async function loadAuthoritativeInputs({
     ),
     ecommerceSettingsById: Object.fromEntries(entries.map(([id, , , settings]) => [id, settings])),
     promotionsByProductId: Object.fromEntries(entries.filter(([, , , , promotion]) => promotion).map(([id, , , , promotion]) => [id, promotion])),
+    settingsExist,
     allocationsByProduct,
     physicalStocksByPath,
   };
@@ -433,7 +436,7 @@ export async function confirmEcommercePayment({
     }
 
     const requestedItems = normalizeCheckoutItems(order.items);
-    const { productsById, stocksById, ecommerceSettingsById, promotionsByProductId, allocationsByProduct, physicalStocksByPath } = await loadAuthoritativeInputs({
+    const { productsById, stocksById, ecommerceSettingsById, settingsExist, promotionsByProductId, allocationsByProduct, physicalStocksByPath } = await loadAuthoritativeInputs({
       requestedItems,
       locationId,
       origin,
@@ -481,6 +484,17 @@ export async function confirmEcommercePayment({
       }
     }
 
+    // Same transaction as the sale. A replay returns above, before this increment.
+    if (channel) for (const { productId, quantity } of prepared.items) {
+      const { day, sold } = webInventory(null, ecommerceSettingsById[productId], timestamp);
+      if (ecommerceSettingsById[productId].salesDay > day)
+        throw commerceError("ecommerce-sale-day-changed", "Cambió el día comercial. Reintentá la conciliación.", 409);
+      operations.push({
+        type: settingsExist.has(productId) ? "update" : "create",
+        path: "ecommerceProductSettings/" + productId,
+        data: { productId, salesDay: day, soldToday: sold + quantity },
+      });
+    }
     saleId = `ecommerce_sale_${stableKey}`;
     const crm = await prepareCommerceCustomer({
       customer: prepared.customer,
@@ -593,7 +607,7 @@ export async function confirmEcommercePayment({
           // A paid unit stays reserved until shipping consumes it at the chosen origin.
           // Keep a finite Firestore timestamp so existing physical stock guards apply.
           const hold = {
-            quantity: allocation.quantity, pooled: true,
+            quantity: allocation.quantity, paid: true,
             expiresAt: new Date("9999-12-31T23:59:59.000Z"),
           };
           operations.push({

@@ -1,3 +1,4 @@
+import { argentinaSaleDay } from "../shared/webInventory.mjs";
 import {
   createContext,
   useCallback,
@@ -73,8 +74,20 @@ export function CommerceCatalogProvider({ children }) {
     const refreshOnReturn = () => {
       if (document.visibilityState === "visible") refresh().catch(() => {});
     };
+    // Refresh an open catalogue once on a change of business day, without polling Firestore.
+    let day = argentinaSaleDay(new Date());
+    const timer = setInterval(() => {
+      const current = argentinaSaleDay(new Date());
+      if (current !== day) {
+        day = current;
+        refreshOnReturn();
+      }
+    }, 15000);
     document.addEventListener("visibilitychange", refreshOnReturn);
-    return () => document.removeEventListener("visibilitychange", refreshOnReturn);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshOnReturn);
+    };
   }, [refresh]);
 
   const products = useMemo(

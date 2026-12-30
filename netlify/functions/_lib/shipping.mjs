@@ -83,6 +83,7 @@ export async function preparePaidEcommerceFulfillment({ transaction, order, sale
     publicCode: order.orderCode || sale.saleCode, publicLookupId, creationSource: "ecommerce", createdBy: actor,
     commercialLocationId: sale.locationId, commercialLocationName: sale.locationName,
     stockOriginType: sale.stockOriginType, stockOriginId: sale.stockOriginId, stockOriginName: sale.stockOriginName,
+    reservedStoreId: committed ? null : order.pricingOrigin?.id || null,
     stockOrigins: [...stockOrigins.values()],
     stockCommitMode: committed ? "immediate" : "deferred", stockCommitState: sale.stockCommitState, stockMovementIds: [],
     status: committed ? "aprobado" : "solicitud_pendiente", fulfillmentType: pickup ? "pickup" : "delivery", deliveryType: pickup ? "pickup" : order.defaultTransport || env.ECOMMERCE_DEFAULT_TRANSPORT || "repository",

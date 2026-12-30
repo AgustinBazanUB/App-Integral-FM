@@ -1,3 +1,4 @@
+import { webBalance } from "../../shared/webInventory.mjs";
 import { useEffect, useRef, useState } from "react";
 import {
   Badge,
@@ -19,11 +20,11 @@ import {
 import { formatMoney, formatDateTime } from "../formatters";
 import SaleInvoicePanel from "../components/SaleInvoicePanel";
 import EcommerceDeliverySettings, { deliverySettingsPayload, editDeliverySettings } from "../components/EcommerceDeliverySettings";
-import { LOCATION_TYPES } from "../../modules/locations/domain/locations.js";
+
 
 const empty = {
   active: false,
-  stockScope: "all_active",
+  stockScope: "selected",
   defaultOrigin: { type: "location", id: "" },
   authorizedOrigins: [],
   excludedOrigins: [],
@@ -32,7 +33,6 @@ const empty = {
   delivery: { enabled: false, rates: [] },
 };
 const originKey = (row) => `${row?.type}:${row?.id}`;
-const originLabel = (row) => row.type === "warehouse" ? "Depósito" : LOCATION_TYPES[row.locationType] || "Ubicación";
 export default function EcommercePage() {
   const navigate = useNavigate();
   const [data, setData] = useState(null),
@@ -69,6 +69,7 @@ export default function EcommercePage() {
         enabled: saved.enabled !== false,
         priceOverride: saved.priceOverride ?? "",
         minimumRemainingStock: saved.minimumRemainingStock ?? 0,
+        dailyLimit: saved.dailyLimit ?? "",
         sourceAlertThresholds: { ...(saved.sourceAlertThresholds || {}) },
         parcelGrams: saved.parcel?.grams ?? "",
         parcelVolume: saved.parcel?.volumeCm3 ?? "",
@@ -113,23 +114,11 @@ export default function EcommercePage() {
   const origins = data
     ? data.stockOrigins || []
     : [];
-  const allStock = channel.stockScope === "all_active";
-  const selectionField = allStock ? "excludedOrigins" : "authorizedOrigins";
-  const selections = channel[selectionField] || [];
-  const channelOriginOptions = [
-    ...origins,
-    ...(selections
-      .filter((item) => !origins.some((row) => row.type === item.type && row.id === item.id))
-      .map((item) => {
-        const source = item.type === "warehouse"
-          ? data?.warehouses?.find((row) => row.id === item.id)
-          : data?.locations?.find((row) => row.id === item.id);
-        return { ...item, name: source?.name || item.id, disallowed: true };
-      })),
-  ];
   const edit = () => {
     const current = data.channel || empty;
-    setChannel({ ...structuredClone(current), delivery: editDeliverySettings(current.delivery) });
+    const defaultOrigin = origins.some(row => originKey(row) === originKey(current.defaultOrigin))
+      ? current.defaultOrigin : empty.defaultOrigin;
+    setChannel({ ...structuredClone(current), defaultOrigin, delivery: editDeliverySettings(current.delivery) });
     setConfigure(!configure);
   };
   const save = () =>
@@ -139,6 +128,9 @@ export default function EcommercePage() {
         requestId,
         channel: {
           ...channel,
+          stockScope: "selected",
+          authorizedOrigins: [channel.defaultOrigin],
+          excludedOrigins: [],
           delivery: deliverySettingsPayload(channel.delivery),
         },
       });
@@ -155,6 +147,7 @@ export default function EcommercePage() {
       ...draft,
       priceOverride: draft.priceOverride === "" ? null : Number(draft.priceOverride),
       minimumRemainingStock: Number(draft.minimumRemainingStock || 0),
+      dailyLimit: draft.dailyLimit === "" ? null : Number(draft.dailyLimit),
       parcel: parcelGrams !== "" || parcelVolume !== "" ? { grams: Number(parcelGrams), volumeCm3: Number(parcelVolume) } : null,
       sourceAlertThresholds: Object.fromEntries(
         Object.entries(draft.sourceAlertThresholds || {}).map(([key, value]) => [key, Number(value || 0)]),
@@ -209,12 +202,22 @@ export default function EcommercePage() {
     (groups[categoryName] ||= []).push(product);
     return groups;
   }, {});
-  const configuredSourceKeys = new Set((data?.configuredStockOrigins || []).map(originKey));
-  const stockRowsFor = (product) => {
-    const rows = data?.stockByProduct?.[product.id] || [];
-    return origins.map((source) => rows.find((row) => row.type === source.type && row.originId === source.id)
-      || { productId: product.id, type: source.type, originId: source.id, originName: source.name, currentStock: 0, reservedStock: 0, active: false });
+  const updateBalances = async () => {
+    try {
+      setBusy(true);
+      const inventory = await ecommerceAdminRequest({ mode: "inventory" });
+      setData(current => ({ ...current, ...inventory }));
+      setError("");
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      setBusy(false);
+    }
   };
+  const store = data?.configuredStockOrigins?.[0];
+  const stockRowsFor = product => (data?.stockByProduct?.[product.id] || []).map(row => ({
+    ...row, reservedStock: row.balance.reserved,
+  }));
   const lowStockAlerts = (data?.products || []).flatMap((product) => {
     const thresholds = data.productSettings?.[product.id]?.sourceAlertThresholds || {};
     return stockRowsFor(product).flatMap((row) => {
@@ -263,7 +266,7 @@ export default function EcommercePage() {
           </nav>
           {configurationSection === "channel" && <>
           <div className="fm-ecommerce-config-toolbar" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "1rem", flexWrap: "wrap" }}>
-            <p>Configurá el canal, sus orígenes y las opciones de entrega.</p>
+            <p>Configurá el local y las opciones de entrega.</p>
             <Link className="fm-button fm-button--secondary" to="/gestion/metrics/sales?channel=ecommerce">
               Ver métricas de ventas web
             </Link>
@@ -279,7 +282,7 @@ export default function EcommercePage() {
             Canal activo
           </label>
           <p>
-            El stock web se suma automáticamente desde los locales y depósitos seleccionados. Las ferias y los eventos no pueden usarse como origen.
+            La web comparte el inventario de un solo local. Cada reserva reduce la disponibilidad hasta el pago o la liberación. Envíos descuenta las unidades al confirmar el local.
           </p>
           <FormField label="Transporte predeterminado">
             <Select
@@ -320,67 +323,13 @@ export default function EcommercePage() {
               </label>
             ))}
           </fieldset>
-          <FormField label="Stock que abastece la tienda">
-            <Select
-              value={allStock ? "all_active" : "selected"}
-              onChange={(e) => setChannel({ ...channel, stockScope: e.target.value })}
-            >
-              <option value="all_active">Todas las ubicaciones y depósitos activos</option>
-              <option value="selected">Sólo los orígenes elegidos</option>
+          <FormField label="Local que abastece la tienda" required hint="El punto de retiro puede ser distinto. Guardá el canal antes de revisar el stock.">
+            <Select value={channel.defaultOrigin.id} onChange={event =>
+              setChannel({ ...channel, defaultOrigin: { type: "location", id: event.target.value } })}>
+              <option value="">Elegí un local activo</option>
+              {origins.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
             </Select>
           </FormField>
-          <FormField label="Origen prioritario">
-            <Select
-              value={`${channel.defaultOrigin?.type}:${channel.defaultOrigin?.id}`}
-              onChange={(e) => {
-                const [type, id] = e.target.value.split(":");
-                setChannel({
-                  ...channel,
-                  defaultOrigin: { type, id },
-                  authorizedOrigins: [
-                    ...(channel.authorizedOrigins || []).filter(
-                      (row) => row.id !== id || row.type !== type,
-                    ),
-                    { type, id },
-                  ],
-                  excludedOrigins: (channel.excludedOrigins || []).filter((row) => originKey(row) !== originKey({ type, id })),
-                });
-              }}
-            >
-              <option value="location:">Elegí el origen real</option>
-              {origins.map((row) => (
-                <option
-                  key={`${row.type}:${row.id}`}
-                  value={`${row.type}:${row.id}`}
-                >
-                  {row.name} · {originLabel(row)}
-                </option>
-              ))}
-            </Select>
-          </FormField>
-          <fieldset>
-            <legend>Orígenes habilitados</legend>
-            <p>{allStock ? "Los nuevos orígenes activos se suman automáticamente. Desmarcá los que quieras excluir." : "Marcá las ubicaciones y depósitos que abastecen la tienda."}</p>
-            {channelOriginOptions.map((row) => (
-              <label key={`${row.type}:${row.id}`} style={{ display: "block" }}>
-                <input
-                  type="checkbox"
-                  checked={allStock !== selections.some((item) => originKey(item) === originKey(row))}
-                  disabled={originKey(row) === originKey(channel.defaultOrigin)}
-                  onChange={(e) => {
-                    const keep = e.target.checked !== allStock;
-                    setChannel({
-                      ...channel,
-                      [selectionField]: keep
-                        ? [...selections, { type: row.type, id: row.id }]
-                        : selections.filter((item) => originKey(item) !== originKey(row)),
-                    });
-                  }}
-                />
-                {row.name} · {originLabel(row)}{row.disallowed ? " · inactivo" : ""}
-              </label>
-            ))}
-          </fieldset>
           <label>
             <input
               type="checkbox"
@@ -435,7 +384,7 @@ export default function EcommercePage() {
             delivery={channel.delivery}
             onChange={(delivery) => setChannel((current) => ({ ...current, delivery }))}
           />
-          <Button loading={busy} onClick={save}>
+          <Button loading={busy} disabled={!channel.defaultOrigin.id} onClick={save}>
             Guardar configuración
           </Button>
           </>}
@@ -494,7 +443,9 @@ export default function EcommercePage() {
           )}
           {configurationSection === "products" && (
             <div className="fm-ecommerce-products-config">
-              <p>Los cambios de precio y disponibilidad se aplican sólo al catálogo web. El stock se calcula con los orígenes del canal, descontando las reservas y el mínimo que quieras conservar.</p>
+              <p>{store ? <strong>Inventario de {store.name}</strong> : "Guardá un local activo en Canal y entregas."} · El mínimo se conserva para ventas presenciales. El cupo se renueva a medianoche, hora argentina.</p>
+              <Button variant="secondary" loading={busy} onClick={updateBalances}>Actualizar disponibilidad</Button>
+              <small>Saldo consultado a las {new Date(data.inventoryTime).toLocaleTimeString("es-AR", { timeZone: "America/Argentina/Buenos_Aires" })} (Argentina). Los cambios de cada producto se guardan por separado.</small>
               <Panel title={`Alertas de stock${lowStockAlerts.length ? ` · ${lowStockAlerts.length}` : ""}`}>
                 {lowStockAlerts.length ? <ul className="fm-ecommerce-stock-alert-list">
                   {lowStockAlerts.map((alert) => <li key={`${alert.productId}:${alert.type}:${alert.originName}`}>
@@ -502,7 +453,7 @@ export default function EcommercePage() {
                     <strong>{alert.productName}</strong>
                     <span>{alert.originName} · {alert.type === "warehouse" ? "depósito" : "local"}: {alert.remaining} disponibles (aviso en {alert.threshold})</span>
                   </li>)}
-                </ul> : <p>No hay alertas activas. Configurá umbrales por local o depósito en cada producto.</p>}
+                </ul> : <p>No hay alertas activas. Configurá el aviso del local en cada producto.</p>}
               </Panel>
               {Object.entries(productGroups).map(([categoryName, products]) => (
                 <Panel key={categoryName} title={categoryName}>
@@ -510,11 +461,10 @@ export default function EcommercePage() {
                     {products.map((product) => {
                       const draft = productDrafts[product.id] || { enabled: true, priceOverride: "", minimumRemainingStock: 0, sourceAlertThresholds: {} };
                       const stockRows = stockRowsFor(product);
-                      const physicalStock = stockRows.reduce((sum, row) => sum + (row.active ? Math.max(0, row.currentStock) : 0), 0);
-                      const webRows = stockRows.filter(row => row.active && configuredSourceKeys.has(row.type + ":" + row.originId));
-                      const reserved = webRows.reduce((sum, row) => sum + row.reservedStock, 0);
-                      const totalRemaining = webRows.reduce((sum, row) => sum + Math.max(0, row.currentStock - row.reservedStock), 0);
-                      const webAvailable = draft.enabled === false ? 0 : Math.max(0, totalRemaining - Number(draft.minimumRemainingStock || 0));
+                      const balance = webBalance(stockRows[0]?.balance || { physical: 0, reserved: 0, pending: 0 }, {
+                        ...data.balances?.[product.id], ...draft,
+                        dailyLimit: draft.dailyLimit === "" ? null : draft.dailyLimit,
+                      }, new Date(data.inventoryTime));
                       return <article key={product.id} className="fm-ecommerce-product-config">
                         <div className="fm-ecommerce-product-config__header">
                           <div><h3>{product.name}</h3><p>{product.abbreviation || product.categoryName || "Producto del catálogo"}</p></div>
@@ -522,11 +472,18 @@ export default function EcommercePage() {
                         </div>
                         <div className="fm-ecommerce-product-config__fields">
                           <FormField label="Precio web (ARS)"><input type="number" min="1" step="1" value={draft.priceOverride} placeholder={product.defaultPrice ? `Habitual: ${formatMoney(product.defaultPrice)}` : "Ingresá un precio web"} onChange={(e) => updateProductDraft(product.id, "priceOverride", e.target.value)} /></FormField>
-                          <FormField label="Stock mínimo total protegido" hint="La tienda vende sólo el excedente. Al llegar a este total, muestra Sin stock."><input type="number" min="0" step="1" value={draft.minimumRemainingStock} onChange={(e) => updateProductDraft(product.id, "minimumRemainingStock", e.target.value)} /></FormField>
-                          <div className="fm-ecommerce-product-config__availability">
-                            <div>Stock físico total activo <strong>{physicalStock} unidades</strong></div>
-                            <div>Reservado para pedidos web <strong>{reserved} unidades</strong></div>
-                            <div>Disponible para la web <strong>{webAvailable} unidades</strong></div>
+                          <FormField label="Stock mínimo protegido" hint="La tienda sólo vende el excedente del mínimo."><input type="number" min="0" step="1" value={draft.minimumRemainingStock} onChange={(e) => updateProductDraft(product.id, "minimumRemainingStock", e.target.value)} /></FormField>
+                          <FormField label="Cupo diario online" hint="Dejá vacío para vender sin límite diario. Con 0 se pausa la venta web.">
+                            <input type="number" min="0" max="1000000" step="1" placeholder="Sin límite" value={draft.dailyLimit ?? ""}
+                              onChange={e => updateProductDraft(product.id, "dailyLimit", e.target.value)} />
+                          </FormField>
+                          <div className="fm-ecommerce-product-config__availability" aria-live="polite">
+                            <div>Stock del local <strong>{balance.physical}</strong></div>
+                            <div>Reservadas <strong>{balance.reserved}</strong></div>
+                            <div>Vendidas hoy <strong>{balance.sold}</strong></div>
+                            <div>Por pagar <strong>{balance.pending}</strong></div>
+                            <div>Cupo restante <strong>{balance.remaining ?? "Sin límite"}</strong></div>
+                            <div>Disponible online <strong>{data.channel?.active ? balance.available : 0} unidades</strong></div>
                           </div>
                         </div>
                         <fieldset className="fm-form-grid">
@@ -539,19 +496,19 @@ export default function EcommercePage() {
                           </FormField>
                         </fieldset>
                         <fieldset className="fm-ecommerce-product-config__sources">
-                          <legend>Alertas por origen</legend>
+                          <legend>Aviso del local</legend>
                           {stockRows.length ? stockRows.map((row) => {
                             const key = `${row.type}:${row.originId}`;
                             const remaining = Math.max(0, row.currentStock - row.reservedStock);
                             const threshold = Number(draft.sourceAlertThresholds?.[key] || 0);
                             return <div key={key} className="fm-ecommerce-product-config__source">
-                              <span>{row.originName} · {row.type === "warehouse" ? "Depósito" : "Local"}: {remaining} disponibles</span>
+                              <span>{row.originName} · {remaining} disponibles</span>
                               <FormField label="Avisar al llegar a"><input type="number" min="0" step="1" value={draft.sourceAlertThresholds?.[key] ?? 0} onChange={(e) => updateProductDraft(product.id, "sourceAlertThresholds", { ...draft.sourceAlertThresholds, [key]: e.target.value })} /></FormField>
                               {threshold > 0 && remaining <= threshold ? <Badge tone="warning">Stock bajo</Badge> : null}
                             </div>;
-                          }) : <p>Elegí locales o depósitos en “Canal y entregas” para asignar stock.</p>}
+                          }) : <p>Este producto no tiene stock asignado en el local.</p>}
                         </fieldset>
-                        <Button loading={busy} onClick={() => saveProduct(product.id)}>Guardar configuración web</Button>
+                        <Button loading={busy} aria-label={`Guardar configuración web de ${product.name}`} onClick={() => saveProduct(product.id)}>Guardar configuración web</Button>
                       </article>;
                     })}
                   </div>

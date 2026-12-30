@@ -19,7 +19,7 @@ import {
   stockCollectionPath,
   webStockAvailability,
 } from "./_lib/ecommerce/channelService.mjs";
-import { reservedStockQuantity } from "../../src/shared/stockReservations.mjs";
+import { webInventory } from "../../src/shared/webInventory.mjs";
 import { canAccessAdministration } from "../../src/gestion/permissions.js";
 import { processPaywayPayment } from "./_lib/ecommerce/paywayService.mjs";
 import { invoiceAfterPayment } from "./_lib/ecommerce/invoiceDelivery.mjs";
@@ -37,26 +37,27 @@ export default async function handler(request) {
     const session = await requireFirebaseAdmin(request),
       body = await request.json();
     let result;
-    if (body.mode === "resources") {
-      const [channel, locations, warehouses, orders, sales, users, products, categories, productSettings, promotions] =
+    if (body.mode === "resources" || body.mode === "inventory") {
+      const inventoryOnly = body.mode === "inventory";
+      const [channel, locations, orders, sales, users, products, categories, productSettings, promotions] =
         await Promise.all([
           adminGetDocument("channels/ecommerce"),
           adminListDocuments("locations"),
-          adminListDocuments("warehouses"),
-          adminListDocuments("orders"),
-          adminListDocuments("sales"),
-          adminListDocuments("users"),
-          adminListDocuments("products"),
-          adminListDocuments("productCategories"),
+          inventoryOnly ? [] : adminListDocuments("orders"),
+          inventoryOnly ? [] : adminListDocuments("sales"),
+          inventoryOnly ? [] : adminListDocuments("users"),
+          inventoryOnly ? [] : adminListDocuments("products"),
+          inventoryOnly ? [] : adminListDocuments("productCategories"),
           adminListDocuments("ecommerceProductSettings"),
-          adminListDocuments("ecommercePromotions"),
+          inventoryOnly ? [] : adminListDocuments("ecommercePromotions"),
         ]);
       const now = new Date();
-      const stockOrigins = physicalStockOrigins(locations, warehouses, now);
+      const stockOrigins = physicalStockOrigins(locations, now);
       const activeProducts = products
         .filter((row) => row.active !== false && row.deleted !== true)
         .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "es"));
-      const stockRowsByOrigin = await Promise.all(stockOrigins.map(async (origin) => {
+      const configuredStockOrigins = stockOrigins.filter(row => channelIncludesOrigin(channel?.data, row));
+      const stockRowsByOrigin = await Promise.all(configuredStockOrigins.map(async (origin) => {
         const rows = await adminListDocuments(stockCollectionPath(origin), { maxDocuments: 5000 });
         return rows.map((row) => ({
           productId: row.id,
@@ -64,7 +65,7 @@ export default async function handler(request) {
           originId: origin.id,
           originName: origin.name || origin.id,
           currentStock: Number(row.currentStock) || 0,
-          reservedStock: reservedStockQuantity(row, now),
+          balance: webInventory(row, {}, now),
           active: isActiveWebStock(row),
         }));
       }));
@@ -73,10 +74,13 @@ export default async function handler(request) {
         if (!stockByProduct[row.productId]) stockByProduct[row.productId] = [];
         stockByProduct[row.productId].push(row);
       }
-      result = {
+      const inventory = {
+        stockOrigins, configuredStockOrigins, stockByProduct, inventoryTime: now.toISOString(),
+        balances: Object.fromEntries(productSettings.map(row => [row.id, { salesDay: row.salesDay, soldToday: row.soldToday }])),
+      };
+      result = inventoryOnly ? inventory : {
         channel: channel?.data || null,
         locations: stockOrigins.filter((row) => row.type === "location" && row.locationType === "store"),
-        warehouses: stockOrigins.filter((row) => row.type === "warehouse"),
         users: users
           .filter((row) => row.active === true && canAccessAdministration(row))
           .map((row) => ({ id: row.id, name: row.name })),
@@ -84,11 +88,7 @@ export default async function handler(request) {
         categories: categories.filter((row) => row.active !== false && row.deleted !== true),
         productSettings: Object.fromEntries(productSettings.map((row) => [row.productId || row.id, row])),
         promotions: Object.fromEntries(promotions.map((row) => [row.productId || row.id, row])),
-        stockOrigins,
-        configuredStockOrigins: channel?.data
-          ? stockOrigins.filter((row) => channelIncludesOrigin(channel.data, row))
-          : [],
-        stockByProduct,
+        ...inventory,
         orders: orders.filter((row) => row.sourceType === "ecommerce"),
         sales: sales.filter((row) => row.sourceType === "ecommerce"),
       };

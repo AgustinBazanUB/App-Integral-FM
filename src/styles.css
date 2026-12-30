@@ -2690,11 +2690,45 @@ input::placeholder {
   flex: 1 1 180px;
 }
 
-.fm-ecommerce-product-config__availability {
-  align-self: end;
-  padding-bottom: 9px;
+.fm-ecommerce-product-config__header label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
-
+.fm-ecommerce-product-config__header input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  accent-color: #856012;
+}
+.fm-ecommerce-product-config__fields {
+  align-items: flex-start;
+}
+.fm-ecommerce-product-config__fields > .fm-ecommerce-product-config__availability {
+  flex: 1 1 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(134px, 1fr));
+  gap: 8px;
+  padding: 12px;
+  background: #faf7ef;
+  border-radius: 10px;
+  font-size: 13px;
+  color: #57472e;
+}
+.fm-ecommerce-product-config__availability strong {
+  display: block;
+  font-size: 18px;
+  color: #332711;
+}
+.fm-ecommerce-product-config__availability > :last-child strong {
+  color: #73510d;
+}
+.fm-ecommerce-product-config fieldset {
+  min-width: 0;
+  border: 1px solid #ded7c9;
+  border-radius: 10px;
+  padding: 12px;
+}
 .fm-ecommerce-product-config__sources {
   display: grid;
   gap: 12px;

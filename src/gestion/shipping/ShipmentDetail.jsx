@@ -68,7 +68,7 @@ export function ShipmentContent({ shipment, profile, reload, internal = false, r
       </>}
       {mode === "pickup_complete" && <FormField label="Código de retiro"><input value={form.pickupCode || ""} onChange={event => set("pickupCode",event.target.value)}/></FormField>}
       {mode === "retry" && <><FormField label="Ubicación actual del pedido"><Select value={form.retryFrom || ""} onChange={event => set("retryFrom", event.target.value)}><option value="">Elegí su ubicación física</option><option value="origin">En origen, listo para retirar</option>{shipment.deliveryType === "repository" && <option value="repository">Recibido en repositorio</option>}<option value="final">Con el repartidor, durante reparto final</option></Select></FormField><label className="fm-shipping-check"><input type="checkbox" checked={form.physicalPositionConfirmed || false} onChange={event => set("physicalPositionConfirmed", event.target.checked)} />Confirmé físicamente dónde está el pedido</label><p>El stock ya está imputado. El reintento no genera otra venta ni otra salida de inventario.</p></>}
-      {mode === "approve" && <FormField label="Origen físico real" required><Select value={form.origin} onChange={event => set("origin", event.target.value)}><option value="">Elegí ubicación o depósito</option>{origins.filter(row => row.active !== false && row.deleted !== true &&
+      {mode === "approve" && <FormField label="Origen físico real" required><Select value={form.origin} onChange={event => set("origin", event.target.value)}><option value="">{awaitingWebOrigin ? "Confirmá el local reservado" : "Elegí ubicación o depósito"}</option>{origins.filter(row => (!awaitingWebOrigin || (row.type === "location" && (!shipment.reservedStoreId || row.id === shipment.reservedStoreId))) && row.active !== false && row.deleted !== true &&
         (row.type === "warehouse" ? can(profile, "warehouse", "edit") : can(profile, "locations", "adjustStock")))
         .map(row => <option key={`${row.type}:${row.id}`} value={`${row.type}:${row.id}`}>{row.type === "warehouse" ? "Depósito" : "Local"} · {row.name}</option>)}</Select></FormField>}
       {(mode === "address" || mode === "approve" && !awaitingWebOrigin) && <ShippingFields value={form} onChange={setForm} administrative={mode !== "address"} people={people} />}
@@ -126,7 +126,7 @@ export function ShipmentContent({ shipment, profile, reload, internal = false, r
     {awaitingWebOrigin && (mode === "approve" ? operationForm : (
       <Panel title="Stock reservado · Origen pendiente"
         action={canApprove && <Button onClick={() => open("approve")}>Elegir origen</Button>}>
-        <p>El pedido está pagado. Las unidades ya están reservadas en el stock total de la tienda. Elegí el local o depósito desde donde sale el pedido.</p>
+        <p>El pedido está pagado. Las unidades están reservadas en el local de la tienda. Confirmá ese local para descontarlas una sola vez.</p>
       </Panel>
     ))}
     <LabelPreview url={preview} onClose={() => setPreview(null)} />

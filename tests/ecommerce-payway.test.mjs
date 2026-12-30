@@ -11,6 +11,7 @@ import { summarizeSales } from "../src/modules/locations/domain/saleFacts.js";
 import { ensurePendingInvoice, syncInvoiceToSale } from "../netlify/functions/_lib/arca/invoicePersistence.mjs";
 import { prepareEcommerceInvoiceFiscal } from "../netlify/functions/_lib/ecommerce/fiscalService.mjs";
 import { previewPaywayBilling, requestPaywayInvoice, validatePaywayBilling } from "../netlify/functions/_lib/ecommerce/paywayFiscalService.mjs";
+import { webInventory } from "../src/shared/webInventory.mjs";
 import { reservedStockQuantity } from "../src/shared/stockReservations.mjs";
 import { deliverOrderInvoice, invoiceAfterPayment, orderHasDocument, syncAndDeliverInvoice } from "../netlify/functions/_lib/ecommerce/invoiceDelivery.mjs";
 import { assertConsumerIdentification, normalizeBilling } from "../netlify/functions/_lib/ecommerce/channelService.mjs";
@@ -224,8 +225,12 @@ test("la edición espera la confirmación de Payway y respeta un pago aprobado",
 test("un intento rechazado por Payway admite edición y un nuevo pedido", async () => {
   for (const status of ["rejected", "cancelled"]) {
     const s = await setup();
+    s.db.documents.set("ecommerceProductSettings/oil", { dailyLimit: 2 });
+    const available = () => webInventory(s.db.documents.get("locationStock/valle/items/oil"), s.db.documents.get("ecommerceProductSettings/oil"), now).available;
+    assert.equal(available(), 0);
     s.gateway.charge = async payload => receipt(payload, { status });
     await s.process();
+    assert.equal(available(), 2);
     const edit = { mode: "edit", orderId: s.order.id, accessToken };
     assert.deepEqual(await s.process({ body: edit }), { editable: true });
     assert.equal(rows(s.db, "sales").length, 0);

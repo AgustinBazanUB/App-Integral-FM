@@ -118,7 +118,7 @@ async function seed() {
     "locationStock/qa-lavalle/items/qa-oil": {
       productId: "qa-oil",
       active: true,
-      currentStock: 100,
+      currentStock: 20,
       priceMode: "default",
     },
     "locationStock/qa-other/items/qa-oil": {
@@ -130,7 +130,7 @@ async function seed() {
     "warehouseStock/qa-warehouse/items/qa-oil": {
       productId: "qa-oil",
       active: true,
-      currentStock: 100,
+      currentStock: 50,
       priceMode: "default",
     },
     "warehouseStock/qa-empty/items/qa-oil": {
@@ -145,12 +145,8 @@ async function seed() {
       type: "ecommerce",
       active: true,
       defaultOrigin: { type: "location", id: "qa-lavalle" },
-      authorizedOrigins: [
-        { type: "location", id: "qa-lavalle" },
-        { type: "location", id: "qa-other" },
-        { type: "warehouse", id: "qa-warehouse" },
-        { type: "warehouse", id: "qa-empty" },
-      ],
+      stockScope: "selected",
+      authorizedOrigins: [{ type: "location", id: "qa-lavalle" }],
       authorizedUserIds: [],
       pickup: {
         enabled: true,

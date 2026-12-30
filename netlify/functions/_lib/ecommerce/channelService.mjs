@@ -1,4 +1,4 @@
-import { adminGetDocument, adminListDocuments } from "../firestoreAdminRest.mjs";
+import { adminGetDocument } from "../firestoreAdminRest.mjs";
 import { commerceError } from "./commerceDomain.mjs";
 import { assertValidCuit } from "../arca/cuit.mjs";
 import { consumerThreshold, validConsumerDocument } from "../../../../src/shared/consumerInvoice.mjs";
@@ -10,7 +10,7 @@ import {
 } from "../../../../src/gestion/customers/customerDomain.js";
 
 export const WEB_CHANNEL_ID = "ecommerce";
-export const ALL_ACTIVE_STOCK = "all_active";
+
 export const SELECTED_STOCK = "selected";
 export const originKey = (origin) => origin && `${origin.type}:${origin.id}`;
 export const originDocumentPath = (origin) =>
@@ -33,10 +33,7 @@ export function webStockAvailability(stock, now, excludeOrderId) {
 }
 
 export function webPricingStock(channel, stocks) {
-  // An automatic stock pool may change without changing the price of a product.
-  return channel?.stockScope === ALL_ACTIVE_STOCK
-    ? { priceMode: "default" }
-    : stocks.find(isActiveWebStock) || { priceMode: "default" };
+  return stocks.find(isActiveWebStock) || { priceMode: "default" };
 }
 const clean = (value, max = 150) =>
   String(value || "")
@@ -57,24 +54,18 @@ export function checkedOrigin(value = {}) {
 }
 
 export function isActiveStockOrigin(type, source, now = new Date()) {
-  if (!source || source.deleted === true) return false;
-  return type === "warehouse" ? source.active !== false : isLocationActiveNow(source, now);
+  return type === "location" && source && (source.type || "store") === "store"
+    && !source.deleted && isLocationActiveNow(source, now);
 }
 
-export function physicalStockOrigins(locations, warehouses, now = new Date()) {
-  return [
-    ...locations.filter((row) => isActiveStockOrigin("location", row, now))
-      .map((row) => ({ ...row, type: "location", locationType: row.type || "store" })),
-    ...warehouses.filter((row) => isActiveStockOrigin("warehouse", row, now))
-      .map((row) => ({ ...row, type: "warehouse" })),
-  ];
+export function physicalStockOrigins(locations, now = new Date()) {
+  return locations.filter(row => isActiveStockOrigin("location", row, now))
+    .map(row => ({ ...row, type: "location", locationType: "store" }));
 }
 
+// Old pooled configurations use only their explicitly selected default store.
 export function channelIncludesOrigin(channel, origin) {
-  const key = originKey(origin);
-  return channel.stockScope === ALL_ACTIVE_STOCK
-    ? !(channel.excludedOrigins || []).some((row) => originKey(row) === key)
-    : (channel.authorizedOrigins || []).some((row) => originKey(row) === key);
+  return origin?.type === "location" && originKey(channel?.defaultOrigin) === originKey(origin);
 }
 
 function namedOrigin(origin, source) {
@@ -122,31 +113,10 @@ export async function resolveChannelOrigin(
   return namedOrigin(origin, snapshot.data);
 }
 
-export async function resolveChannelOrigins(channel, {
-  env = process.env, getDocument = adminGetDocument, listDocuments = adminListDocuments, now = new Date(),
-} = {}) {
-  let origins;
-  if (channel.stockScope === ALL_ACTIVE_STOCK) {
-    const [locations, warehouses] = await Promise.all([
-      listDocuments("locations", { env }),
-      listDocuments("warehouses", { env }),
-    ]);
-    origins = physicalStockOrigins(locations, warehouses, now)
-      .map((row) => namedOrigin(checkedOrigin(row), row))
-      .filter((row) => channelIncludesOrigin(channel, row));
-  } else {
-    const selected = [...new Map((channel.authorizedOrigins || []).map((row) => [originKey(row), row])).values()];
-    origins = (await Promise.all(selected.map(async (row) => {
-      const origin = checkedOrigin(row);
-      const source = (await getDocument(originDocumentPath(origin), { env }))?.data;
-      return isActiveStockOrigin(origin.type, source, now) ? namedOrigin(origin, source) : null;
-    }))).filter(Boolean);
-  }
-  const priority = originKey(channel.defaultOrigin);
-  return origins.sort((left, right) =>
-    Number(originKey(right) === priority) - Number(originKey(left) === priority)
-    || originKey(left).localeCompare(originKey(right)));
+export async function resolveChannelOrigins(channel, options = {}) {
+  return [await resolveChannelOrigin(channel, channel.defaultOrigin, options)];
 }
+
 export function assertConsumerIdentification(billing, total, env) {
   if (billing?.mode === "fiscal") return;
   const required = total >= consumerThreshold(env.ARCA_CONSUMER_FINAL_ID_THRESHOLD);

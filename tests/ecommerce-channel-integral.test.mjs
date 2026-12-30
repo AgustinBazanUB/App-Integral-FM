@@ -1,3 +1,5 @@
+import { webInventory } from "../src/shared/webInventory.mjs";
+import { locationStockQuantity } from "../src/shared/operationalWritePlans.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -16,7 +18,7 @@ import {
 } from "../netlify/functions/_lib/ecommerce/commerceService.mjs";
 import { confirmEcommercePayment } from "../netlify/functions/_lib/ecommerce/paymentService.mjs";
 import {
-  configureWebChannel,
+  configureWebChannel, configureWebProduct,
   manageWebOrder,
 } from "../netlify/functions/_lib/ecommerce/orderManagement.mjs";
 import {
@@ -55,8 +57,6 @@ const channel = {
   active: true,
   authorizedOrigins: [
     { type: "location", id: "valle" },
-    { type: "warehouse", id: "infal" },
-    { type: "location", id: "other" },
   ],
   defaultOrigin: { type: "location", id: "valle" },
   pickup: {
@@ -152,7 +152,7 @@ const checkoutAt = (db, body, at) => db.runTransaction(tx => createEcommerceOrde
 
 const checkout = (db, body = request()) =>
   db.runTransaction((tx) => createEcommerceOrder({ body, env, now, ...tx }));
-const approve = (db, order) =>
+const approve = (db, order, at = now) =>
   db.runTransaction((tx) =>
     confirmEcommercePayment({
       orderId: order.id,
@@ -162,7 +162,7 @@ const approve = (db, order) =>
       reference: `simulation:${order.id}`,
       actor: { uid: admin.id, role: "admin" },
       env,
-      now,
+      now: at,
       ...tx,
     }),
   );
@@ -272,7 +272,7 @@ test("Ir al checkout protege las últimas unidades durante diez minutos con dos 
   assert.equal(rows(db, "stockMovements").length, 0);
 });
 
-test("mínimo global de diez y precio web: vende sólo el excedente y reserva fuera del principal", async () => {
+test("mínimo local de diez y precio web: sólo reserva el excedente del local", async () => {
   const db = setup();
   const shop = "locationStock/valle/items/oil";
   const depot = "warehouseStock/infal/items/oil";
@@ -282,11 +282,13 @@ test("mínimo global de diez y precio web: vende sólo el excedente y reserva fu
   db.documents.set("ecommerceProductSettings/oil", { productId: "oil", enabled: true, minimumRemainingStock: 10, priceOverride: 1200 });
   assert.equal((await catalogAt(db)).products[0].stockState, "out");
   db.documents.get(depot).currentStock = 2;
+  assert.equal((await catalogAt(db)).products[0].stockState, "out");
+  db.documents.get(shop).currentStock = 12;
   assert.equal((await catalogAt(db)).products[0].stockState, "available");
   const body = request("carrito_excedente");
   const hold = await reserve(db, body);
-  assert.equal(reservedStockQuantity(db.documents.get(shop), now), 0);
-  assert.equal(reservedStockQuantity(db.documents.get(depot), now), 2);
+  assert.equal(reservedStockQuantity(db.documents.get(shop), now), 2);
+  assert.equal(reservedStockQuantity(db.documents.get(depot), now), 0);
   assert.equal((await catalogAt(db)).products[0].stockState, "out");
   const quoteCart = await loadDeliveryQuoteCart(body.items, {
     env, now, getDocument: db.getDocument, listDocuments: db.listDocuments, checkoutReservation: body,
@@ -300,14 +302,15 @@ test("mínimo global de diez y precio web: vende sólo el excedente y reserva fu
   const { order } = await checkoutAt(db, { ...body, checkoutReservation: true }, new Date(+now + 240000));
   assert.equal(new Date(order.reservationExpiresAt).valueOf(), hold.expiresAt);
   assert.equal(order.subtotal, 2400);
-  assert.equal(reservedStockQuantity(db.documents.get(depot), now), 2);
+  assert.equal(reservedStockQuantity(db.documents.get(depot), now), 0);
   const { order: paid } = await approve(db, order);
   assert.equal(db.documents.get(depot).currentStock, 2);
   assert.equal(rows(db, "stockMovements").length, 0);
   assert.equal((await catalogAt(db, new Date(+now + 720000))).products[0].stockState, "out");
-  await shipping(db, paid, "approve", { originType: "warehouse", originId: "infal" });
+  await assert.rejects(shipping(db, paid, "approve", { originType: "warehouse", originId: "infal" }));
+  await shipping(db, paid, "approve", { originType: "location", originId: "valle" });
   assert.equal(db.documents.get(shop).currentStock, 10);
-  assert.equal(db.documents.get(depot).currentStock, 0);
+  assert.equal(db.documents.get(depot).currentStock, 2);
   assert.equal((await catalogAt(db)).products[0].stockState, "out");
   assert.equal(rows(db, "stockMovements").length, 1);
 });
@@ -327,91 +330,120 @@ test("soltar el carrito restaura disponibilidad y una clave ajena no puede liber
   assert.equal(rows(db, "orders").length, 0);
 });
 
-test("el total usa todos los orígenes activos y queda agotado aunque el stock físico siga reservado", async () => {
-  const db = setup();
-  db.documents.set("channels/ecommerce", {
-    ...channel,
-    stockScope: "all_active",
-    authorizedOrigins: [],
-    excludedOrigins: [{ type: "location", id: "other" }],
-  });
-  const shopPath = "locationStock/valle/items/oil";
-  const warehousePath = "warehouseStock/infal/items/oil";
-  const fairPath = "locationStock/feria/items/oil";
-  Object.assign(db.documents.get(shopPath), { currentStock: 1, priceMode: "custom", priceOverride: 1900 });
-  db.documents.get(warehousePath).currentStock = 1;
-  db.documents.set("locations/future", { name: "Próximo evento QA", type: "event", active: true, scheduleStartAt: "2026-10-17T13:00:00Z" });
-  db.documents.set("locationStock/future/items/oil", { currentStock: 100, active: true });
-  db.documents.set("warehouses/closed", { name: "Depósito inactivo QA", active: false });
-  db.documents.set("warehouseStock/closed/items/oil", { currentStock: 100, active: true });
-  const purchase = request("all_stock_0001", { items: [{ productId: "oil", quantity: 3 }] });
-
-  await assert.rejects(() => checkout(db, purchase), (error) => error.code === "ecommerce-stock-insufficient");
-  db.documents.set("locations/feria", { name: "Feria activa QA", type: "fair", active: true });
-  db.documents.set(fairPath, { currentStock: 1, active: true });
-  const { order } = await checkout(db, purchase);
-  assert.equal(order.total, 3500);
-  assert.equal(order.items[0].stockAllocations, undefined);
-  for (const path of [shopPath, warehousePath, fairPath]) {
-    const stock = db.documents.get(path);
-    assert.equal(stock.currentStock, 1);
-    assert.equal(stock.reservedQuantity, 1);
-    assert.equal(stock.ecommerceReservationsExpireAt.toISOString(), "2026-10-16T15:10:00.000Z");
-  }
-  const catalog = await loadEcommerceCatalog({ env, now, getDocument: db.getDocument, listDocuments: db.listDocuments });
-  assert.equal(catalog.products[0].stockState, "out");
-  assert.equal(catalog.products[0].stock, null);
-
-  const [paid] = await Promise.all([approve(db, order), approve(db, order)]);
-  const afterCheckoutExpiry = new Date(now.valueOf() + 2 * 3600000);
-  for (const path of [shopPath, warehousePath, fairPath]) {
-    assert.equal(db.documents.get(path).currentStock, 1);
-    assert.equal(reservedStockQuantity(db.documents.get(path), afterCheckoutExpiry), 1);
-  }
-  const after = await loadEcommerceCatalog({ env, now: afterCheckoutExpiry, getDocument: db.getDocument, listDocuments: db.listDocuments });
-  assert.equal(after.products[0].stockState, "out");
-  assert.equal(db.documents.get("warehouses/closed").active, false);
-  assert.equal(db.documents.get("locationStock/other/items/oil").currentStock, 4);
-  assert.equal(rows(db, "sales").length, 1);
-  assert.equal(rows(db, "shipments")[0].status, "solicitud_pendiente");
-  await assert.rejects(() => shipping(db, paid.order, "approve", { originType: "location", originId: "valle" }), /unidades físicas suficientes/);
-  assert.equal(rows(db, "stockMovements").length, 0);
+const shopPath = "locationStock/valle/items/oil";
+const settingsPath = "ecommerceProductSettings/oil";
+const units = (key, quantity) => request(key, { items: [{ productId: "oil", quantity }] });
+const balance = (db, at = now) => webInventory(db.documents.get(shopPath), db.documents.get(settingsPath), at);
+const configureProduct = (db, settings) => configureWebProduct({
+  body: { requestId: crypto.randomUUID(), productId: "oil", settings }, session: session(admin),
+  env, now, runTransaction: db.runTransaction,
 });
 
-test("Gestión elige local o depósito aun con todo el stock reservado y no lo descuenta dos veces", async () => {
+test("1–7: sólo local, piso, venta física, ingresos, agotado y exceso", async () => {
   const db = setup();
-  const shop = "locationStock/valle/items/oil";
-  const depot = "warehouseStock/infal/items/oil";
-  db.documents.get(shop).currentStock = 2;
-  db.documents.get(depot).currentStock = 2;
-  db.documents.get("locationStock/other/items/oil").currentStock = 0;
-  const pending = { ...request("reservado_primero"), checkoutReservation: true };
-  await reserve(db, pending);
-  const pendingOrderId = "ecommerce_order_" + pending.requestId;
-  const { order: second } = await checkout(db, request("reservado_segundo"));
-  const { order: paid } = await approve(db, second);
-  assert.equal(db.documents.get(depot).ecommerceReservations[second.id].quantity, 2);
-  await assert.rejects(() => checkout(db, request("tercero_sin_stock")), { code: "ecommerce-stock-insufficient" });
+  const shop = db.documents.get(shopPath);
+  const depot = db.documents.get("warehouseStock/infal/items/oil");
+  shop.currentStock = 20;
+  depot.currentStock = 50;
+  Object.assign(db.documents.get("channels/ecommerce"), { stockScope: "all_active", authorizedOrigins: [] });
+  for (const type of ["event", "fair"]) {
+    db.documents.set("locations/" + type, { type, active: true });
+    db.documents.set("locationStock/" + type + "/items/oil", { active: true, currentStock: 99 });
+  }
+  async function expectUnits(n) {
+    assert.equal(balance(db).available, n);
+    assert.equal((await catalogAt(db)).products[0].stockState, n ? "available" : "out");
+    await assert.rejects(reserve(db, units(crypto.randomUUID(), n+1)), { code: "ecommerce-stock-insufficient" });
+    if (n) await loadDeliveryQuoteCart(units("quote_items", n).items, { env, now, getDocument: db.getDocument, listDocuments: db.listDocuments });
+  }
+  await expectUnits(20);
+  await configureProduct(db, { minimumRemainingStock: 10 });
+  await expectUnits(10);
+  const plan = buildOperationalSalePlan({
+    profile: admin, location: { id: "valle", name: "QA" }, stocks: [shop], stamp: now,
+    items: [{ productId: "oil", name: "QA", qty: 3, unitPrice: 1000, subtotal: 3000 }],
+    discountSummary: { total: 3000, discounts: [] }, saleId: "qa_sale", movementIds: ["qa_mov"],
+    dateKey: "2026-10-16", prefix: "QA",
+  });
+  Object.assign(shop, plan.stockWrites[0].stockData);
+  await expectUnits(7);
+  shop.currentStock = locationStockQuantity({ existing: shop, mode: "add", requested: 5 }).currentStock;
+  await expectUnits(12);
+  depot.currentStock += 100;
+  await expectUnits(12);
+  shop.currentStock = 10;
+  await expectUnits(0);
+  await assert.rejects(checkout(db), { code: "ecommerce-stock-insufficient" });
+});
 
-  await shipping(db, paid, "approve", { originType: "location", originId: "valle" });
-  assert.equal(db.documents.get(shop).currentStock, 0);
-  assert.equal(db.documents.get(depot).currentStock, 2);
-  assert.equal(db.documents.get(depot).ecommerceReservations[pendingOrderId].quantity, 2);
-  assert.equal(db.documents.get("ecommerceOperations/checkout_hold_" + pendingOrderId).items[0].reservationAllocations[0].id, "infal");
-  assert.equal(rows(db, "stockMovements")[0].inventoryId, "valle");
-  assert.equal(db.documents.get("orders/" + second.id).reservationStatus, "consumed");
-  assert.equal(db.documents.get("shipments/" + paid.shipmentId).itemsSnapshot[0].stockAllocations[0].id, "valle");
+test("8–12: cupo concurrente, liberación, pago repetido, despacho y medianoche argentina", async () => {
+  const db = setup();
+  db.documents.get(shopPath).currentStock = 50;
+  await configureProduct(db, { minimumRemainingStock: 15, dailyLimit: 10 });
+  assert.equal(balance(db).available, 10);
+  const earlier = new Date(+now - 600001);
+  const attempts = await Promise.allSettled(["first_0001", "second_0002"].map(key => reserve(db, units(key, 10), earlier)));
+  assert.equal(attempts.filter(r => r.status === "fulfilled").length, 1);
+  assert.equal(attempts.find(r => r.status === "rejected").reason.code, "ecommerce-stock-insufficient");
+  assert.equal(balance(db, earlier).available, 0);
+  assert.equal(balance(db).available, 10);
+  const pending = await checkout(db, units("pending_00001", 4));
+  await manage(db, pending.order, { mode: "cancel" });
+  assert.equal(balance(db).available, 10);
+  const purchase = await checkout(db, units("four_units", 4));
+  const paid = await approve(db, purchase.order);
+  await approve(db, purchase.order);
+  assert.equal(balance(db).sold, 4);
+  assert.equal(balance(db).available, 6);
+  await shipping(db, paid.order, "approve", { originType: "location", originId: "valle" });
+  assert.equal(db.documents.get(shopPath).currentStock, 46);
+  assert.equal(balance(db).available, 6);
+  const last = await checkout(db, units("six_units", 6));
+  await approve(db, last.order);
+  const before = new Date("2026-10-17T02:59:59.999Z"), after = new Date("2026-10-17T03:00:00Z");
+  assert.equal(balance(db, before).available, 0);
+  await assert.rejects(reserve(db, units("one_unit_1", 1), before), { code: "ecommerce-stock-insufficient" });
+  assert.equal((await catalogAt(db, before)).products[0].stockState, "out");
+  assert.equal(balance(db, after).available, 10);
+  assert.equal(balance(db, after).reserved, 6);
+  const nextCart = units("one_unit_2", 10);
+  await reserve(db, nextCart, after);
+  const next = await checkoutAt(db, { ...nextCart, checkoutReservation: true }, after);
+  await approve(db, next.order, after);
+  assert.equal(balance(db, after).sold, 10);
+  assert.equal(balance(db, after).reserved, 16);
+  assert.equal(db.documents.get(shopPath).currentStock, 46);
+});
 
-  const { order: pendingOrder } = await checkout(db, pending);
-  const { order: firstPaid } = await approve(db, pendingOrder);
-  const catalog = await loadEcommerceCatalog({ env, now, getDocument: db.getDocument, listDocuments: db.listDocuments });
-  assert.equal(catalog.products[0].stockState, "out");
-  await shipping(db, firstPaid, "approve", { originType: "warehouse", originId: "infal" });
-  assert.equal(db.documents.get(depot).currentStock, 0);
-  assert.equal(db.documents.get(depot).reservedQuantity, 0);
-  assert.equal(rows(db, "stockMovements").length, 2);
-  assert.equal(rows(db, "sales").length, 2);
-  assert.equal(db.documents.get("sales/" + firstPaid.saleId).stockOriginId, "infal");
+test("cupo vacío, cero y cambio sin perder ventas; carrito cruza medianoche", async () => {
+  const db = setup();
+  await assert.rejects(configureProduct(db, { dailyLimit: 1.2 }));
+  await configureProduct(db, { dailyLimit: 0 });
+  await assert.rejects(checkout(db));
+  await configureProduct(db, { dailyLimit: null });
+  await approve(db, (await checkout(db)).order);
+  await configureProduct(db, { dailyLimit: 5 });
+  assert.equal(balance(db).available, 3);
+  const before = new Date("2026-10-17T02:59:59Z"), after = new Date(+before+1000);
+  await reserve(db, units("night_cart", 3), before);
+  assert.equal(balance(db, after).available, 2);
+  assert.equal(balance(db, new Date(+after+600000)).available, 5);
+});
+
+test("no admite ferias, eventos, depósitos ni cambios de local con reservas", async () => {
+  const db = setup();
+  const setStore = (id, type = "location") => configureWebChannel({
+    body: { requestId: crypto.randomUUID(), channel: { ...channel, defaultOrigin: { id, type }, authorizedOrigins: [{ id, type }] } },
+    session: session(admin), env, now, runTransaction: db.runTransaction,
+  });
+  await assert.rejects(setStore("infal", "warehouse"));
+  for (const type of ["fair", "event"]) {
+    db.documents.set("locations/" + type, { type, active: true });
+    await assert.rejects(setStore(type));
+  }
+  await setStore("other");
+  await reserve(db, units("cart_other", 4));
+  await assert.rejects(setStore("valle"), /reservas vigentes/);
 });
 
 test("Venta Rápida, vendedor y transferencias respetan la última unidad web con timestamps de Firestore", () => {
@@ -464,56 +496,12 @@ test("pago concurrente registra una venta y origen concurrente imputa una sola s
   assert.equal(rows(db, "shipments")[0].assignedPreparerIds.length, 0);
   assert.ok(rows(db, "alerts").length > 0);
 });
-test("un pedido anterior conserva la reasignación de su reserva y del stock ya descontado", async () => {
-  const db = setup(),
-    { order } = await checkout(db);
-  const legacy = db.documents.get("orders/" + order.id);
-  delete legacy.stockCommitMode;
-  delete legacy.pricingOrigin;
-  Object.assign(legacy, { stockOriginType: "location", stockOriginId: "valle", stockOriginName: "Local QA",
-    locationId: "valle", locationName: "Local QA" });
-  legacy.items = legacy.items.map(({ reservationAllocations, ...item }) => ({ ...item, stockAllocations: reservationAllocations }));
-  delete db.documents.get("locationStock/valle/items/oil").ecommerceReservations[order.id].pooled;
-  await manage(db, order, {
-    mode: "origin",
-    origin: { type: "warehouse", id: "infal" },
-  });
-  assert.equal(
-    reservedStockQuantity(
-      db.documents.get("locationStock/valle/items/oil"),
-      now,
-    ),
-    0,
-  );
-  assert.equal(
-    reservedStockQuantity(
-      db.documents.get("warehouseStock/infal/items/oil"),
-      now,
-    ),
-    2,
-  );
-  await approve(db, order);
-  assert.equal(
-    db.documents.get("warehouseStock/infal/items/oil").currentStock,
-    18,
-  );
-  const sale = rows(db, "sales")[0];
-  await manage(db, order, {
-    mode: "origin",
-    origin: { type: "location", id: "other" },
-  });
-  assert.equal(
-    db.documents.get("warehouseStock/infal/items/oil").currentStock,
-    20,
-  );
-  assert.equal(
-    db.documents.get("locationStock/other/items/oil").currentStock,
-    2,
-  );
-  assert.equal(rows(db, "sales")[0].stockOriginId, sale.stockOriginId);
-  assert.equal(rows(db, "stockMovements").length, 3);
-  assert.equal(db.documents.get(`orders/${order.id}`).originHistory.length, 2);
+test("ningún pedido web puede reasignarse a depósito", async () => {
+  const db = setup(), { order } = await checkout(db);
+  await assert.rejects(manage(db, order, { mode: "origin", origin: { type: "warehouse", id: "infal" } }));
+  assert.equal(db.documents.get("warehouseStock/infal/items/oil").currentStock, 20);
 });
+
 test("origen insuficiente, reserva vencida y cancelación son coherentes", async () => {
   const db = setup(),
     { order } = await checkout(db);

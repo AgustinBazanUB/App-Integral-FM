@@ -1,3 +1,4 @@
+import { webInventory } from "../../../../src/shared/webInventory.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { adminRunTransaction, adminGetDocument } from "../firestoreAdminRest.mjs";
 import { commerceError } from "./commerceDomain.mjs";
@@ -148,6 +149,9 @@ export async function processPaywayPayment({ body, env = process.env, now = new 
           stocks.set(path, await tx.getDocument(path));
           const stock = stocks.get(path)?.data;
           const hold = stock?.ecommerceReservations?.[body.orderId];
+          const settings = (await tx.getDocument("ecommerceProductSettings/" + item.productId))?.data;
+          if (webInventory(stock, settings, now, body.orderId).available < allocation.quantity)
+            throw commerceError("ecommerce-reservation-invalid", "Revisá el cupo y stock disponibles antes de pagar.", 409);
           if (!hold || !Number.isSafeInteger(allocation.quantity) || allocation.quantity <= 0 || hold.quantity !== allocation.quantity
               || new Date(hold.expiresAt) <= now || webStockAvailability(stock, now, body.orderId) < allocation.quantity)
             throw commerceError("ecommerce-reservation-invalid", "La reserva de stock ya no está disponible.", 409);

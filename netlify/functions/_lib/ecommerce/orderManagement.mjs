@@ -7,7 +7,6 @@ import {
   normalizeEcommerceRequestId,
 } from "./commerceDomain.mjs";
 import {
-  ALL_ACTIVE_STOCK,
   SELECTED_STOCK,
   WEB_CHANNEL_ID,
   checkedOrigin,
@@ -63,25 +62,23 @@ export async function configureWebChannel({
         `channels/${WEB_CHANNEL_ID}`,
       );
       const channel = body.channel || {};
-      const stockScope = channel.stockScope ?? SELECTED_STOCK;
-      if (![ALL_ACTIVE_STOCK, SELECTED_STOCK].includes(stockScope))
-        fail("Elegí cómo abastecer el stock del canal web.", 400);
-      const authorizedOrigins = [...new Map((channel.authorizedOrigins || [])
-        .map(checkedOrigin).map((row) => [originKey(row), row])).values()];
-      const excludedOrigins = [...new Map((channel.excludedOrigins || [])
-        .map(checkedOrigin).map((row) => [originKey(row), row])).values()];
-      if (stockScope === SELECTED_STOCK && (!authorizedOrigins.length || authorizedOrigins.length > 20))
-        fail("Habilitá entre uno y veinte orígenes.", 400);
-      const candidate = { ...channel, stockScope, authorizedOrigins, excludedOrigins };
-      const origin = await resolveChannelOrigin(
-        candidate,
-        checkedOrigin(channel.defaultOrigin),
-        { env, getDocument: transaction.getDocument, now },
-      );
-      if (stockScope === SELECTED_STOCK)
-        await Promise.all(authorizedOrigins.map((entry) => resolveChannelOrigin(candidate, entry, {
-          env, getDocument: transaction.getDocument, now,
-        })));
+      const stockScope = SELECTED_STOCK;
+      const origin = await resolveChannelOrigin(channel, checkedOrigin(channel.defaultOrigin), {
+        env, getDocument: transaction.getDocument, now,
+      });
+      if ((channel.stockScope && channel.stockScope !== stockScope) ||
+          channel.excludedOrigins?.length || (channel.authorizedOrigins &&
+          (channel.authorizedOrigins.length !== 1 || originKey(channel.authorizedOrigins[0]) !== originKey(origin))))
+        fail("Seleccioná un único local para abastecer la tienda.", 400);
+      const authorizedOrigins = [{ type: origin.type, id: origin.id }];
+      const excludedOrigins = [];
+      // Do not strand an in-flight payment when switching stores.
+      const prior = previous?.data.defaultOrigin;
+      if (prior?.type === "location" && originKey(prior) !== originKey(origin)) {
+        const stocks = await transaction.listDocuments("locationStock/" + id(prior.id) + "/items");
+        if (stocks.some(stock => reservedStockQuantity(stock, now) > 0))
+          fail("Hay reservas vigentes en el local anterior. Resolvé los pedidos antes de cambiar de local.");
+      }
       const pickup = {
         enabled: channel.pickup?.enabled === true,
         locationId: String(channel.pickup?.locationId || ""),
@@ -183,6 +180,9 @@ export async function configureWebProduct({
   const priceOverride = settings.priceOverride == null || settings.priceOverride === ""
     ? null
     : Number(settings.priceOverride);
+  const dailyLimit = settings.dailyLimit === "" || settings.dailyLimit == null ? null : settings.dailyLimit;
+  if (dailyLimit !== null && (!Number.isSafeInteger(dailyLimit) || dailyLimit < 0 || dailyLimit > 1000000))
+    fail("El cupo diario debe ser un entero entre 0 y 1.000.000 o quedar vacío.", 400);
   const minimumRemainingStock = Number(settings.minimumRemainingStock ?? 0);
   const sourceAlertThresholds = settings.sourceAlertThresholds || {};
   const parcel = settings.parcel == null ? null : {
@@ -200,7 +200,7 @@ export async function configureWebProduct({
     fail("Configurá hasta cien umbrales de alerta de stock.", 400);
 
   const fingerprint = createHash("sha256")
-    .update(JSON.stringify({ productId, settings: { enabled, priceOverride, minimumRemainingStock, sourceAlertThresholds, ...parcelSettings }, actor: session.uid }))
+    .update(JSON.stringify({ productId, settings: { enabled, priceOverride, minimumRemainingStock, dailyLimit: settings.dailyLimit, sourceAlertThresholds, ...parcelSettings }, actor: session.uid }))
     .digest("hex");
   return runTransaction(async (transaction) => {
     const profile = (await transaction.getDocument(`users/${session.uid}`))?.data;
@@ -220,7 +220,7 @@ export async function configureWebProduct({
     const product = productSnapshot?.data;
     if (!product || product.deleted === true) fail("El producto no existe en el catálogo.", 404);
     const channel = channelSnapshot?.data;
-    const origins = channel && channel.stockScope !== ALL_ACTIVE_STOCK
+    const origins = channel
       ? await resolveChannelOrigins(channel, { env, ...transaction, now })
       : [];
     const stockSnapshots = await Promise.all(origins.map((row) => transaction.getDocument(originStockPath(row, productId))));
@@ -249,6 +249,7 @@ export async function configureWebProduct({
       enabled,
       priceOverride,
       minimumRemainingStock,
+      dailyLimit: Object.hasOwn(settings, "dailyLimit") ? dailyLimit : previous?.data.dailyLimit ?? null,
       sourceAlertThresholds: cleanThresholds,
       ...parcelSettings,
       updatedAt: now,
@@ -259,7 +260,7 @@ export async function configureWebProduct({
     await transaction.commitDocuments([
       { type: previous ? "update" : "create", path, data },
       { type: "create", path: receiptPath, data: { fingerprint, result, createdAt: now } },
-      { type: "create", path: `auditLogs/ecommerce_product_${requestId}`, data: { moduleId: "ecommerce", action: "product.configured", entityId: productId, entityType: "product", userId: session.uid, description: `Configuración web actualizada: ${enabled ? "habilitado" : "deshabilitado"}; precio ${priceOverride ?? "habitual"}; reserva ${minimumRemainingStock} unidades`, createdAt: now } },
+      { type: "create", path: `auditLogs/ecommerce_product_${requestId}`, data: { moduleId: "ecommerce", action: "product.configured", entityId: productId, entityType: "product", userId: session.uid, description: `Configuración web actualizada: ${enabled ? "habilitado" : "deshabilitado"}; precio ${priceOverride ?? "habitual"}; mínimo ${minimumRemainingStock}; cupo diario ${data.dailyLimit ?? "sin límite"}`, createdAt: now } },
     ]);
     return result;
   }, { env });
@@ -304,9 +305,7 @@ export async function configureWebPromotion({
     const origins = channel?.data
       ? await resolveChannelOrigins(channel.data, { env, ...transaction, now })
       : [];
-    const stockSnapshots = channel?.data?.stockScope === ALL_ACTIVE_STOCK
-      ? []
-      : await Promise.all(origins.map((row) => transaction.getDocument(originStockPath(row, productId))));
+    const stockSnapshots = await Promise.all(origins.map((row) => transaction.getDocument(originStockPath(row, productId))));
     const pricingStock = webPricingStock(channel?.data, stockSnapshots.map((row) => row?.data));
     let basePrice = Number(productSettings?.data?.priceOverride ?? product.data.defaultPrice);
     try {
