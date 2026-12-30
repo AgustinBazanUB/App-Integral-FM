@@ -1,3 +1,4 @@
+import { argentinaSaleDay } from "../shared/webInventory.mjs";
 import {
   createContext,
   useCallback,
@@ -6,18 +7,23 @@ import {
   useMemo,
   useState,
 } from "react";
-import { products as editorialProducts } from "../data/products";
+import { giftOccasions, products as editorialProducts } from "../data/products";
 import { fetchEcommerceCatalog } from "../services/ecommerceService";
 
 const CommerceCatalogContext = createContext(null);
 const editorialById = Object.fromEntries(editorialProducts.map((product) => [product.id, product]));
 const editorialBySlug = Object.fromEntries(editorialProducts.map((product) => [product.slug, product]));
+const editorialIdByLegacySlug = {
+  "almendras-naturales-500g": "nuts-almonds",
+  "pistachos-con-cascara-400g": "nuts-pistachios",
+};
 
 function mergeEditorial(commercial) {
   const editorial =
     (commercial.editorialId && editorialById[commercial.editorialId])
     || editorialById[commercial.id]
     || editorialBySlug[commercial.slug]
+    || editorialById[editorialIdByLegacySlug[commercial.slug]]
     || null;
 
   return {
@@ -27,7 +33,9 @@ function mergeEditorial(commercial) {
     image: editorial?.image || commercial.image || commercial.thumb || "",
     imageAlt: editorial?.imageAlt || commercial.name,
     description: editorial?.description || commercial.description || "",
-    formats: editorial?.formats?.length ? editorial.formats : [commercial.abbreviation].filter(Boolean),
+    formats: commercial.abbreviation
+      ? [commercial.abbreviation]
+      : (editorial?.formats?.slice(0, 1) || []),
     attributes: editorial?.attributes || {},
     tags: editorial?.tags || [],
     uses: editorial?.uses || [],
@@ -63,6 +71,23 @@ export function CommerceCatalogProvider({ children }) {
 
   useEffect(() => {
     refresh().catch(() => {});
+    const refreshOnReturn = () => {
+      if (document.visibilityState === "visible") refresh().catch(() => {});
+    };
+    // Refresh an open catalogue once on a change of business day, without polling Firestore.
+    let day = argentinaSaleDay(new Date());
+    const timer = setInterval(() => {
+      const current = argentinaSaleDay(new Date());
+      if (current !== day) {
+        day = current;
+        refreshOnReturn();
+      }
+    }, 15000);
+    document.addEventListener("visibilitychange", refreshOnReturn);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshOnReturn);
+    };
   }, [refresh]);
 
   const products = useMemo(
@@ -88,6 +113,19 @@ export function CommerceCatalogProvider({ children }) {
     ),
     [products],
   );
+
+  const browseProducts = useMemo(
+    () => [
+      ...products,
+      ...editorialProducts.filter((product) => !byEditorialId[product.id]),
+    ],
+    [byEditorialId, products],
+  );
+
+  const resolveDisplayProduct = useCallback((slug) => {
+    const editorial = editorialBySlug[slug] || editorialById[editorialIdByLegacySlug[slug]];
+    return bySlug[slug] || byEditorialId[editorial?.id] || editorial || null;
+  }, [byEditorialId, bySlug]);
 
   const resolveProduct = useCallback(
     (candidate) => {
@@ -118,20 +156,25 @@ export function CommerceCatalogProvider({ children }) {
       paymentProvider: "pending_payway",
     },
     products,
+    browseProducts,
+    giftOccasions,
     byId,
     bySlug,
     byEditorialId,
     resolveProduct,
+    resolveDisplayProduct,
     refresh,
   }), [
     state.status,
     state.error,
     state.catalog,
     products,
+    browseProducts,
     byId,
     bySlug,
     byEditorialId,
     resolveProduct,
+    resolveDisplayProduct,
     refresh,
   ]);
 
