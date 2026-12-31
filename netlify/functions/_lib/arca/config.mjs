@@ -82,11 +82,38 @@ export function assertArcaNetworkAccessAllowed(env = process.env) {
   return environment;
 }
 
+export function requiresReviewedIssuer(env) {
+  return ["production", "deploy-preview", "branch-deploy"].includes(env.CONTEXT)
+    || env.FIREBASE_PROJECT_ID === "app-integral-fm"
+    || (env.FIREBASE_PROJECT_ID === "app-integral-fm-pruebas" && env.FM_LOCAL_EMULATORS !== "true");
+}
+
+// Keep the legal identity outside the client bundle. A trade name cannot replace it.
+export function assertReviewedLegalName(value) {
+  const name = String(value ?? "").trim().replace(/\s+/g, " ").toUpperCase();
+  if (createHash("sha256").update(name).digest("hex") !== "28b50300b3cc1566954add2244f27fd1b976a84d230930614549039753902513") {
+    throw Object.assign(new Error("La razón social no coincide con la del emisor fiscal revisado."), {
+      code: "arca-issuer-name-mismatch", status: 409,
+    });
+  }
+  return name;
+}
+
+export function assertInvoiceIssuer(env) {
+  if (!requiresReviewedIssuer(env)) return;
+  assertFlorMiaIssuer(env.ARCA_ISSUER_CUIT);
+  assertReviewedLegalName(env.ARCA_ISSUER_LEGAL_NAME);
+  for (const key of ["FISCAL_ADDRESS", "COMMERCIAL_ADDRESS", "GROSS_INCOME", "ACTIVITY_START", "VAT_CONDITION"]) {
+    required("ARCA_ISSUER_" + key, env);
+  }
+}
+
 export function loadArcaPublicConfig(env = process.env, { requirePointOfSale = true } = {}) {
   const environment = arcaEnvironment(env);
   const issuerCuit = assertValidCuit(required("ARCA_ISSUER_CUIT", env), "CUIT del emisor");
-  if (environment.id === "production" && (env.CONTEXT === "production" || env.FIREBASE_PROJECT_ID === "app-integral-fm")) {
+  if (requiresReviewedIssuer(env)) {
     assertFlorMiaIssuer(issuerCuit);
+    assertReviewedLegalName(required("ARCA_ISSUER_LEGAL_NAME", env));
   }
   const result = {
     environment: environment.id,
@@ -212,9 +239,13 @@ export function assertArcaCredentialPairReady(env = process.env, options = {}) {
 
 export function arcaSafeStatus(env = process.env) {
   const pdfIssuerFields = {
+    ...(requiresReviewedIssuer(env) ? {
+      fiscalAddress: String(env.ARCA_ISSUER_FISCAL_ADDRESS || "").trim(),
+      vatCondition: String(env.ARCA_ISSUER_VAT_CONDITION || "").trim(),
+    } : {}),
     legalName: String(env.ARCA_ISSUER_LEGAL_NAME || "").trim(),
     commercialAddress: String(
-      env.ARCA_ISSUER_COMMERCIAL_ADDRESS || env.ARCA_ISSUER_FISCAL_ADDRESS || "",
+      env.ARCA_ISSUER_COMMERCIAL_ADDRESS || (!requiresReviewedIssuer(env) && env.ARCA_ISSUER_FISCAL_ADDRESS) || "",
     ).trim(),
     grossIncome: String(env.ARCA_ISSUER_GROSS_INCOME || "").trim(),
     activityStart: String(env.ARCA_ISSUER_ACTIVITY_START || "").trim(),
@@ -230,12 +261,16 @@ export function arcaSafeStatus(env = process.env) {
   } catch (error) {
     publicConfigError = error.field || error.code || "invalid";
   }
+  let legalNameMatches = false;
+  try { assertReviewedLegalName(env.ARCA_ISSUER_LEGAL_NAME); legalNameMatches = true; } catch { /* report only the match */ }
+  if (requiresReviewedIssuer(env) && !legalNameMatches) invoicePdfIssuerMissingFields.push("legalNameMismatch");
   const credentials = inspectArcaCredentialPair(env);
 
   return {
     environment: publicConfig?.environment || String(env.ARCA_ENVIRONMENT || "homologation"),
     issuerConfigured: Boolean(publicConfig?.issuerCuit),
-    pointOfSaleConfigured: Boolean(String(env.ARCA_POINT_OF_SALE || "").trim()),
+    legalNameMatches,
+    pointOfSaleConfigured: /^\d{1,5}$/.test(String(env.ARCA_POINT_OF_SALE || "").trim()) && Number(env.ARCA_POINT_OF_SALE) > 0,
     certificateConfigured: credentials.certificateConfigured,
     privateKeyConfigured: credentials.privateKeyConfigured,
     credentialsReady: credentials.ready,
@@ -246,7 +281,7 @@ export function arcaSafeStatus(env = process.env) {
     certificateFingerprint256: credentials.fingerprint256,
     credentialErrorCode: credentials.errorCode,
     issuerVatConditionConfigured: Boolean(String(env.ARCA_ISSUER_VAT_CONDITION || "").trim()),
-    invoicePdfIssuerReady: invoicePdfIssuerMissingFields.length === 0,
+    invoicePdfIssuerReady: invoicePdfIssuerMissingFields.length === 0 && (!requiresReviewedIssuer(env) || Boolean(publicConfig)),
     invoicePdfIssuerMissingFields,
     defaultProductVatRate: String(env.ARCA_DEFAULT_PRODUCT_VAT_RATE || "").trim() || null,
     consumerFinalIdThreshold: Number(env.ARCA_CONSUMER_FINAL_ID_THRESHOLD || 0) || null,

@@ -24,6 +24,8 @@ import {
   arcaEnvironment,
   loadArcaPublicConfig,
   productionAutoAuthorizeSources,
+  requiresReviewedIssuer,
+  assertInvoiceIssuer,
 } from "./config.mjs";
 
 function invoicePath(invoiceId) {
@@ -47,7 +49,7 @@ function assertInvoiceEnvironment(invoice, env = process.env) {
     error.runtimeEnvironment = runtimeEnvironment;
     throw error;
   }
-  if (runtimeEnvironment === "production" && (env.CONTEXT === "production" || env.FIREBASE_PROJECT_ID === "app-integral-fm")) {
+  if (requiresReviewedIssuer(env)) {
     const { issuerCuit } = loadArcaPublicConfig(env, { requirePointOfSale: false });
     if (String(invoice.issuerCuit || "").replace(/\D/g, "") !== issuerCuit) {
       throw Object.assign(new Error("La solicitud fiscal pertenece a otro emisor o no identifica su CUIT."), {
@@ -272,6 +274,7 @@ export async function authorizeInvoice({
     return { status: "pending", blocked: true, reason: "retry-not-due-or-exhausted", recovery };
   }
 
+  assertInvoiceIssuer(env);
   const config = loadArcaPublicConfig(env);
   if (config.environment === "production") {
     const productionCaeEnabled = String(env.ARCA_ALLOW_PRODUCTION_CAE || "")

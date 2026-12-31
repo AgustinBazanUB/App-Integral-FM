@@ -1,5 +1,6 @@
 import { buildArcaQrPayload, qrMatrix } from "./invoiceQr.mjs";
 import { ARCA_VAT_RATE_IDS } from "./billing.mjs";
+import { assertInvoiceIssuer, requiresReviewedIssuer } from "./config.mjs";
 
 const PAGE_WIDTH = 595;
 const PAGE_HEIGHT = 842;
@@ -227,12 +228,19 @@ export function buildInvoicePdf({ invoice, env = {} } = {}) {
   }
 
   const issuerEnv = invoice.issuerSnapshot || env;
+  // Never reconstruct an unidentified historical invoice with today's fiscal identity.
+  if (requiresReviewedIssuer(env) && (!invoice.issuerCuit || !issuerEnv.ARCA_ISSUER_CUIT)) {
+    throw Object.assign(new Error("Falta el CUIT histórico del comprobante."), {
+      code: "arca-pdf-issuer-mismatch", status: 409,
+    });
+  }
   const configuredCuit = String(issuerEnv.ARCA_ISSUER_CUIT || "").replace(/\D/g, "");
   if (invoice.issuerCuit && configuredCuit && String(invoice.issuerCuit).replace(/\D/g, "") !== configuredCuit) {
     throw Object.assign(new Error("Se requieren los datos históricos del emisor de este comprobante."), {
       code: "arca-pdf-issuer-mismatch", status: 409,
     });
   }
+  if (!invoice.issuerSnapshot) assertInvoiceIssuer(env);
   const issuer = requiredIssuer(issuerEnv);
   const auth = invoice.authorization || {};
   const sale = invoice.saleSnapshot || {};

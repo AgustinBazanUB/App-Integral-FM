@@ -38,6 +38,8 @@ export default async function handler(request) {
       ok: true, projectId: STAGING_FIREBASE_PROJECT_ID, authentication: true, firestore: true,
       fiscal: {
         issuerMatches, homologation: fiscal.environment === "homologation",
+        legalNameMatches: fiscal.legalNameMatches,
+        caeHomologationEnabled: fiscal.caeHomologationEnabled,
         credentialsReady: fiscal.credentialsReady, pointOfSaleConfigured: fiscal.pointOfSaleConfigured,
         invoicePdfIssuerReady: fiscal.invoicePdfIssuerReady,
       },

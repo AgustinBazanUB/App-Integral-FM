@@ -250,7 +250,7 @@ test("datos antifraude incompletos bloquean antes del claim y del cobro",async()
 });
 test("venta sandbox bloqueada para preparación fiscal productiva",async()=>{
   const s=await setup();const r=await s.process();
-  await assert.rejects(()=>ensurePendingInvoice({sourceType:"ecommerce",sourceId:r.order.saleId,env:{...env,ARCA_ENVIRONMENT:"production",ARCA_POINT_OF_SALE:"3",ARCA_ISSUER_CUIT:"20123456786"},getDocument:s.getDocument}),{code:"ecommerce-simulation-production-fiscal-denied"});
+  await assert.rejects(()=>ensurePendingInvoice({sourceType:"ecommerce",sourceId:r.order.saleId,env:{CONTEXT:"dev",ARCA_ENVIRONMENT:"production",ARCA_POINT_OF_SALE:"3",ARCA_ISSUER_CUIT:"20123456786"},getDocument:s.getDocument}),{code:"ecommerce-simulation-production-fiscal-denied"});
 });
 
 const billingA = {
@@ -413,6 +413,8 @@ for (const [billing, voucherClass] of [[{ mode: "consumer_final" }, "B"],
           patchDocument: s.patchDocument,
           ensureInvoiceFn: (invoiceArgs) => ensurePendingInvoice({
             ...invoiceArgs, createDocument: s.createDocument,
+            // The in-memory invoice uses a fictitious issuer, which a hosted preview rejects.
+            env: { ...invoiceArgs.env, CONTEXT: "dev", FM_LOCAL_EMULATORS: "true" },
           }),
           getTaxpayerFn: async () => ({}),
           inferReceiverFn: () => ({ resolved: true, condition: { id: 1 } }),

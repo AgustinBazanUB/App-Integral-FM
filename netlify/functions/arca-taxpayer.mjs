@@ -1,6 +1,7 @@
 import { safeFiscalError } from "../../src/shared/fiscalRecovery.mjs";
 import { requireFirebaseAdmin } from "./_lib/firebaseAuth.mjs";
 import { getTaxpayer } from "./_lib/arca/registry.mjs";
+import { formatCuit } from "./_lib/arca/cuit.mjs";
 import { inferReceiverVatCondition } from "./_lib/arca/receiver.mjs";
 import { arcaEnvironment, arcaSafeStatus, assertArcaCredentialPairReady, loadArcaPublicConfig } from "./_lib/arca/config.mjs";
 import {
@@ -47,10 +48,11 @@ async function runDiagnostics() {
     throw error;
   }
 
-  const config = loadArcaPublicConfig(process.env);
+  const configuration = arcaSafeStatus(process.env);
+  const config = loadArcaPublicConfig(process.env, { requirePointOfSale: configuration.pointOfSaleConfigured });
   const diagnostics = {
     environment,
-    configuration: arcaSafeStatus(process.env),
+    configuration,
     wsfe: { status: "pending", data: null, error: null },
     pointOfSale: { status: "pending", data: null, error: null },
     registry: { status: "pending", data: null, error: null },
@@ -71,8 +73,9 @@ async function runDiagnostics() {
   try {
     const points = await getPointsOfSale({ env: process.env });
     diagnostics.pointOfSale.data = {
-      selected: config.pointOfSale,
-      found: points.points.some((point) => point.number === config.pointOfSale),
+      selected: config.pointOfSale || null,
+      found: !points.errors.length && points.points.some((point) => point.number === config.pointOfSale
+        && point.blocked !== "S" && (!point.dropDate || point.dropDate === "NULL")),
       returned: points.points.map((point) => point.number),
       errors: points.errors,
     };
@@ -82,7 +85,11 @@ async function runDiagnostics() {
         code: "arca-point-of-sale-not-found",
         status: null,
         causeCode: null,
-        message: `ARCA no devolvió el punto de venta configurado (${config.pointOfSale}).`,
+        message: points.errors.length
+          ? `WSFE devolvió el código ${points.errors[0].code}. Revisá la autorización del certificado para el CUIT emisor.`
+          : !config.pointOfSale
+            ? `Falta elegir punto de venta. ARCA devolvió ${points.points.map(p => p.number).join(", ") || "ninguno"}.`
+            : `ARCA no devolvió el punto de venta ${config.pointOfSale} como habilitado.`,
       };
     }
   } catch (error) {
@@ -146,7 +153,20 @@ export default async function handler(request) {
     if (body?.mode === "status") {
       return json({
         ok: true,
-        status: arcaSafeStatus(process.env),
+        status: {
+          ...arcaSafeStatus(process.env),
+          // Only the authenticated admin status response includes printable details.
+          issuer: {
+            cuit: formatCuit(process.env.ARCA_ISSUER_CUIT || ""),
+            legalName: process.env.ARCA_ISSUER_LEGAL_NAME || "",
+            fiscalAddress: process.env.ARCA_ISSUER_FISCAL_ADDRESS || "",
+            commercialAddress: process.env.ARCA_ISSUER_COMMERCIAL_ADDRESS || "",
+            grossIncome: process.env.ARCA_ISSUER_GROSS_INCOME || "",
+            activityStart: process.env.ARCA_ISSUER_ACTIVITY_START || "",
+            vatCondition: process.env.ARCA_ISSUER_VAT_CONDITION || "",
+            pointOfSale: process.env.ARCA_POINT_OF_SALE || "",
+          },
+        },
       });
     }
 

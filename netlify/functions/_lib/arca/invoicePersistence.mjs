@@ -11,7 +11,7 @@ import {
   invoiceIdFor,
   invoiceIdForEnvironment,
 } from "./billing.mjs";
-import { arcaEnvironment, loadArcaPublicConfig } from "./config.mjs";
+import { arcaEnvironment, loadArcaPublicConfig, requiresReviewedIssuer, assertInvoiceIssuer } from "./config.mjs";
 import { ARCA_BILLING_VERSION } from "./billingVersion.mjs";
 import {buildAuthorizationPlan} from './authorizationPlan.mjs';
 
@@ -51,7 +51,8 @@ function invoicePathFor(invoiceId) {
 
 function fiscalScope(env = process.env) {
   const environment = arcaEnvironment(env).id;
-  if (environment === "production" && (env.CONTEXT === "production" || env.FIREBASE_PROJECT_ID === "app-integral-fm")) {
+  if (requiresReviewedIssuer(env)) {
+    assertInvoiceIssuer(env);
     const { issuerCuit, pointOfSale } = loadArcaPublicConfig(env);
     return { environment, issuerCuit, pointOfSale };
   }

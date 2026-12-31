@@ -11,8 +11,8 @@ import {
   buildInvoicePdf,
   inspectInvoicePdfReadiness,
 } from "../netlify/functions/_lib/arca/invoicePdf.mjs";
-import { syncInvoiceToSale } from "../netlify/functions/_lib/arca/invoicePersistence.mjs";
-import { loadArcaPublicConfig } from "../netlify/functions/_lib/arca/config.mjs";
+import { syncInvoiceToSale, ensurePendingInvoice } from "../netlify/functions/_lib/arca/invoicePersistence.mjs";
+import { loadArcaPublicConfig, arcaSafeStatus, assertReviewedLegalName } from "../netlify/functions/_lib/arca/config.mjs";
 
 const issuerEnv = {
   ARCA_ISSUER_CUIT: "20123456786",
@@ -68,6 +68,31 @@ for (const [voucherClass,voucherType] of [['A',3],['B',8]]) test(`PDF de nota de
 test("el emisor de producción no puede reemplazarse con otro CUIT válido", () => {
   assert.throws(() => loadArcaPublicConfig({ ...issuerEnv, ARCA_POINT_OF_SALE: "1",
     CONTEXT: "production", ARCA_ENVIRONMENT: "production" }), { code: "arca-issuer-mismatch" });
+});
+
+test("homologación alojada exige la identidad revisada antes de crear una factura de cualquier canal", async () => {
+  const env = { ...issuerEnv, CONTEXT: "deploy-preview", ARCA_ENVIRONMENT: "homologation", ARCA_POINT_OF_SALE: "2" };
+  for (const sourceType of ["ecommerce", "admin_quick_sale"]) {
+    await assert.rejects(ensurePendingInvoice({
+      env, sourceType, sourceId: "qa", getDocument: assert.fail, createDocument: assert.fail,
+    }), { code: "arca-issuer-mismatch" });
+  }
+  assert.throws(() => assertReviewedLegalName("Nombre de fantasía"), { code: "arca-issuer-name-mismatch" });
+  const status = arcaSafeStatus({ ...env, ARCA_POINT_OF_SALE: "00000", ARCA_ISSUER_FISCAL_ADDRESS: "" });
+  assert.equal(status.legalNameMatches, false);
+  assert.equal(status.issuerConfigured, false);
+  assert.equal(status.pointOfSaleConfigured, false);
+  assert.equal(status.invoicePdfIssuerReady, false);
+  assert.ok(status.invoicePdfIssuerMissingFields.includes("fiscalAddress"));
+  assert.equal(JSON.stringify(status).includes(issuerEnv.ARCA_ISSUER_LEGAL_NAME), false);
+});
+
+test("una factura histórica sin identificación no se reimprime a nombre del emisor nuevo", () => {
+  const env = { ...issuerEnv, CONTEXT: "deploy-preview" };
+  assert.throws(() => buildInvoicePdf({ invoice: { ...invoice, issuerCuit: null }, env }),
+    { code: "arca-pdf-issuer-mismatch" });
+  assert.throws(() => buildInvoicePdf({ invoice, env }), { code: "arca-issuer-mismatch" });
+  assert.match(buildInvoicePdf({ invoice: { ...invoice, issuerSnapshot: issuerEnv }, env }).pdf.toString("latin1"), /Flor Mia/);
 });
 
 test("el PDF conserva emisor y fecha de la solicitud fiscal tras un cambio de configuración", () => {
