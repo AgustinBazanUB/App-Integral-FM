@@ -1,11 +1,12 @@
 import { withRuntimeCache, invalidateRuntimeCache } from "../services/runtimeCache";
-import { collection, doc, getDoc, getDocs, limit, orderBy, query, runTransaction, serverTimestamp, startAfter, where } from "firebase/firestore";
+import { collection, doc, documentId, getDoc, getDocs, limit, orderBy, query, runTransaction, serverTimestamp, startAfter, where } from "firebase/firestore";
 import { db } from "../services/firebase";
 import { can, normalizedRole } from "../permissions";
 import { listSalesByRange } from "../services/dashboardService";
 import { listMasterProductsShared } from "../services/sharedResources";
 import { addArgentinaDays, argentinaDateKey, argentinaDateFromKey } from "../../modules/locations/domain/time";
 import { isActiveSale, saleDate } from "../../modules/locations/domain/saleFacts";
+import { customerAddedDate } from "./customerExport";
 import { customerPurchaseIndex, validateLoyaltyPolicy } from "./customerPurchases";
 import { customerHistoryGroups } from "../../shared/customerHistoryQueries.mjs";
 
@@ -18,6 +19,27 @@ export async function listCustomerPage(profile, cursor = null) {
   /** @type {any[]} */
   const items = documents.map(item => ({ id: item.id, ...item.data() }));
   return { items: items.filter(item => item.deleted !== true), cursor: documents.at(-1) || null, hasMore: snapshot.size > 50 };
+}
+export async function listAllCustomersForExport(profile) {
+  requireCRM(profile);
+  const pageSize = 500;
+  /** @type {any[]} */
+  const items = [];
+  let cursor = null;
+  for (;;) {
+    const constraints = [orderBy(documentId()), ...(cursor ? [startAfter(cursor)] : []), limit(pageSize)];
+    const snapshot = await getDocs(query(collection(db, "customers"), ...constraints));
+    snapshot.docs.forEach(item => {
+      const data = { id: item.id, ...item.data() };
+      if (data.deleted !== true) items.push(data);
+    });
+    if (snapshot.docs.length < pageSize) break;
+    cursor = snapshot.docs.at(-1);
+  }
+  return items.sort(
+    (a, b) => (customerAddedDate(b)?.getTime() || 0) - (customerAddedDate(a)?.getTime() || 0)
+      || String(a.id).localeCompare(String(b.id)),
+  );
 }
 export async function getLoyaltyPolicy(profile) {
   requireCRM(profile);
