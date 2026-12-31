@@ -1,4 +1,5 @@
 import { adminGetDocument } from "./_lib/firestoreAdminRest.mjs";
+import { arcaSafeStatus, assertFlorMiaIssuer } from "./_lib/arca/config.mjs";
 import { assertFirebaseServiceAccountProject, configuredFirebaseProjectId, STAGING_FIREBASE_PROJECT_ID } from "./_lib/firebaseProject.mjs";
 
 const previewHost = /^deploy-preview-[0-9]+--appintegralflormia\.netlify\.app$/;
@@ -30,7 +31,17 @@ export default async function handler(request) {
     }
     check = "firestore";
     await adminGetDocument("settings/previewFirebaseStatus", { env });
-    return reply(200, { ok: true, projectId: STAGING_FIREBASE_PROJECT_ID, authentication: true, firestore: true });
+    const fiscal = arcaSafeStatus(env);
+    let issuerMatches = false;
+    try { assertFlorMiaIssuer(env.ARCA_ISSUER_CUIT); issuerMatches = true; } catch { /* no identifiers in response */ }
+    return reply(200, {
+      ok: true, projectId: STAGING_FIREBASE_PROJECT_ID, authentication: true, firestore: true,
+      fiscal: {
+        issuerMatches, homologation: fiscal.environment === "homologation",
+        credentialsReady: fiscal.credentialsReady, pointOfSaleConfigured: fiscal.pointOfSaleConfigured,
+        invoicePdfIssuerReady: fiscal.invoicePdfIssuerReady,
+      },
+    });
   } catch {
     return failed();
   }
