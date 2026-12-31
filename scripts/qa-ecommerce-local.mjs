@@ -38,6 +38,7 @@ Object.assign(process.env, {
 // Remove any inherited fiscal/Admin secrets; the local transport accepts only
 // loopback and the known staging project.
 for (const key of [
+  ...Object.keys(process.env).filter((key) => key.startsWith("PAYWAY_")),
   "ARCA_CERTIFICATE_PEM",
   "ARCA_PRIVATE_KEY_PEM",
   "FIREBASE_SERVICE_ACCOUNT_JSON",
@@ -177,6 +178,7 @@ await seed();
 const allowed = new Set([
   "ecommerce-catalog",
   "ecommerce-checkout",
+  "ecommerce-payway",
   "ecommerce-simulated-payment",
   "ecommerce-admin",
   "ecommerce-order-status",
@@ -196,7 +198,7 @@ const server = await createServer({
             req.url?.split("?")[0] || "",
           );
           if (!match) return next();
-          if (!allowed.has(match[1])) {
+          if (!allowed.has(match[1]) || (match[1] === "ecommerce-payway" && req.method !== "GET")) {
             res.writeHead(404);
             return res.end();
           }

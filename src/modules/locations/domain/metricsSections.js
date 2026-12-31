@@ -1,5 +1,26 @@
 import { saleChannelId, metricsChannelOptions } from "./channels.js";
 import { LOCATION_TYPES } from "./locations.js";
+import { isSimulatedSale, saleDate, uniqueSales } from "./saleFacts.js";
+import { argentinaDateKey } from "./time.js";
+
+// Reconcile approved test payments separately from commercial revenue.
+// Read the existing filtered sales only. Shipments and retries are not sales.
+export function webTestSales(sales) {
+  return uniqueSales(sales).filter(sale =>
+    metricsSaleSection(sale) === "ecommerce" && isSimulatedSale(sale)
+    && sale.status === "active" && !sale.deleted && saleDate(sale)
+    && ["approved", "simulated_approved"].includes(sale.paymentStatus)
+  ).map(sale => ({
+    id: sale.id,
+    orderId: sale.orderId,
+    code: sale.saleCode || sale.orderId || sale.id,
+    date: argentinaDateKey(saleDate(sale)),
+    units: (sale.items || []).reduce((sum, item) => sum + Number(item.qty || 0), 0),
+    total: sale.total,
+    payment: sale.paymentStatus === "simulated_approved" ? "Simulado aprobado" : "Sandbox aprobado",
+    stock: sale.stockCommitState === "committed" ? "Salida confirmada" : "Origen pendiente",
+  }));
+}
 
 export const METRICS_SECTIONS = [
   { id: "all", name: "Ventas generales" },

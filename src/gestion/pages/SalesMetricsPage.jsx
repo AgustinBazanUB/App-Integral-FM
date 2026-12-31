@@ -25,7 +25,7 @@ import { useAuth } from "../AuthContext";
 import { useLocation } from "../../router";
 import MetricsFiltersPanel from "../components/MetricsFiltersPanel";
 import BusinessMetricsCards from "../components/BusinessMetricsCards";
-import { applyMetricsSection, metricsContactChannels } from "../../modules/locations/domain/metricsSections";
+import { applyMetricsSection, metricsContactChannels, webTestSales } from "../../modules/locations/domain/metricsSections";
 import { PaymentDonut, SalesLineChart } from "../components/MetricsVisuals";
 import { formatMoney } from "../formatters";
 import { useAsyncData } from "../hooks";
@@ -146,6 +146,7 @@ export default function SalesMetricsPage() {
     () => rangeState.range ? calculateMetrics(filteredSales, rangeState.range) : null,
     [filteredSales, rangeState.range],
   );
+  const testRows = useMemo(() => filters.section === "ecommerce" ? webTestSales(filteredSales) : [], [filters.section, filteredSales]);
   const locationRows = useMemo(() => metrics ? sortableRows(metrics.byLocation, locationSort) : [], [metrics, locationSort]);
   const productRows = metrics?.byProduct || [];
   const rankingRows = productRows.slice(0, 10).map((row, index) => ({ ...row, rank: index + 1 }));
@@ -180,6 +181,18 @@ export default function SalesMetricsPage() {
 
       {!loading && !error && metrics ? (
         <>
+          {testRows.length > 0 && (
+            <Panel title="E-commerce · Ventas de prueba" description="Pagos de prueba aprobados. Estos pedidos quedan fuera de los totales comerciales.">
+              <DataTable rows={testRows} columns={[
+                { key: "date", label: "Fecha (Argentina)" },
+                { key: "code", label: "Pedido", render: row => <span title={row.orderId}>{row.code}</span> },
+                { key: "units", label: "Unidades" },
+                { key: "total", label: "Importe con envío", render: row => formatMoney(row.total) },
+                { key: "payment", label: "Pago" },
+                { key: "stock", label: "Stock" },
+              ]} />
+            </Panel>
+          )}
           <section className="fm-stat-grid fm-metrics-summary" aria-label="Resumen de ventas filtradas" aria-live="polite">
             <StatCard label="Total vendido" value={formatMoney(metrics.total)} hint="Importe final de ventas válidas" icon="CircleDollarSign" tone="olive" />
             <StatCard label="Cantidad de ventas" value={metrics.salesCount} hint="Ventas activas filtradas" icon="ReceiptText" />
@@ -270,7 +283,7 @@ export default function SalesMetricsPage() {
             </Panel>
           </section>
 
-          {!metrics.salesCount ? <Panel><EmptyState icon="ReceiptText" title="No hay ventas para estos filtros" description="Modificá el período o alguna dimensión para ampliar el conjunto analizado." /></Panel> : null}
+          {!metrics.salesCount ? <Panel><EmptyState icon="ReceiptText" title={testRows.length ? "Sin ventas comerciales para estos filtros" : "No hay ventas para estos filtros"} description="Modificá el período o alguna dimensión para ampliar el conjunto analizado." /></Panel> : null}
         </>
       ) : null}
     </div>

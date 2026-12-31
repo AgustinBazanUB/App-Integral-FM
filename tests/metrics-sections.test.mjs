@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyMetricsSection, changeMetricsSection, metricsLocationChoices, metricsLocationTypes, metricsContactChannels } from "../src/modules/locations/domain/metricsSections.js";
+import { webTestSales, applyMetricsSection, changeMetricsSection, metricsLocationChoices, metricsLocationTypes, metricsContactChannels } from "../src/modules/locations/domain/metricsSections.js";
 import { applyMetricsFilters, buildMetricsDateRange, calculateMetrics } from "../src/modules/locations/domain/metrics.js";
 import { saleChannelId } from "../src/modules/locations/domain/channels.js";
 
@@ -79,4 +79,52 @@ test("los tipos disponibles conservan ubicaciones históricas y no ocultan event
   assert.equal(empty.total, 0);
   assert.equal(empty.salesCount, 0);
   assert.equal(empty.ticket, 0);
+});
+
+test("las pruebas web se concilian una vez por venta y nunca suman a los ingresos", () => {
+  const local = sale("control", "store", "in_person", 3000, { createdAt: "2026-12-31T15:00:00Z", items: [{ qty: 2 }] });
+  const web = sale("web-qa", "store", "ecommerce", 10000, {
+    createdAt: "2027-01-01T02:59:59.999Z", orderId: "order1", saleCode: "WEB-001",
+    paymentStatus: "simulated_approved", stockCommitState: "committed", items: [{ qty: 10 }],
+  });
+  const day = buildMetricsDateRange("day", "2026-12-31");
+  const rows = applyMetricsFilters([local, web, web, { ...web, id: "next", createdAt: "2027-01-01T03:00:00Z" }], {}, day);
+  const section = name => applyMetricsSection(rows, { ...state, section: name }, locations);
+  assert.deepEqual(webTestSales(section("ecommerce")), [{
+    id: web.id, orderId: "order1", code: "WEB-001", date: "2026-12-31", units: 10,
+    total: 10000, payment: "Simulado aprobado", stock: "Salida confirmada",
+  }]);
+  assert.deepEqual(section("locations"), [local]);
+  assert.equal(calculateMetrics(section("ecommerce"), day).salesCount, 0);
+  const general = calculateMetrics(rows, day);
+  assert.deepEqual([general.salesCount, general.totalItems, general.total], [1, 2, 3000]);
+});
+
+test("un sandbox aprobado incluye flete y respeta filtros, anulaciones y origen pendiente", () => {
+  const web = sale("qa", "store", "ecommerce", 2850, {
+    paymentEnvironment: "sandbox", shippingAmount: 850, items: [{ productId: "oil", qty: 2, subtotal: 2000 }],
+    createdAt: { toDate: () => new Date("2026-10-30T03:00:00Z") }, stockCommitState: "pending",
+  });
+  const rows = [web, { ...web, id: "cancel", status: "cancelled" }, { ...web, id: "del", deleted: true },
+    { ...web, id: "pending", paymentStatus: "pending" }, { ...web, id: "reject", paymentStatus: "rejected" },
+    { ...web, id: "shop", sourceChannel: "in_person" }, ...sales];
+  const filtered = productId => webTestSales(applyMetricsFilters(rows, { productIds: [productId] }, range));
+  assert.deepEqual(filtered("other"), []);
+  assert.equal(filtered("oil").length, 1);
+  const [row] = filtered("oil");
+  assert.deepEqual([row.units, row.total, row.payment, row.stock], [2, 2850, "Sandbox aprobado", "Origen pendiente"]);
+});
+
+test("dos ventas comerciales ficticias se cuentan una vez en el total y en su canal", () => {
+  const web = sale("web-paid", "store", "ecommerce", 10000, { orderId: "o1", items: [{ qty: 10 }] });
+  const local = sale("physical", "store", "in_person", 3000, { items: [{ qty: 2 }] });
+  const rows = [web, local, web];
+  const totals = section => {
+    const { salesCount, totalItems, total } = report(rows, { ...state, section });
+    return [salesCount, totalItems, total];
+  };
+  assert.deepEqual(totals("ecommerce"), [1, 10, 10000]);
+  assert.deepEqual(totals("locations"), [1, 2, 3000]);
+  assert.deepEqual(totals("all"), [2, 12, 13000]);
+  assert.deepEqual(webTestSales(rows), []);
 });
