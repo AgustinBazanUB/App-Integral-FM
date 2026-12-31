@@ -10,6 +10,7 @@ export async function memoryServices(exports) {
     const snapshot = reference => ({id:reference.id,ref:reference,exists:()=>state.data.has(reference.path),data:()=>structuredClone(state.data.get(reference.path))});
     export const getDoc = async reference => snapshot(reference);
     export const where=(field,op,value)=>({kind:'where',field,op,value});
+    export const documentId=()=>'__name__';
     export const orderBy=(field,direction='asc')=>({kind:'order',field,direction});
     export const limit=count=>({kind:'limit',count});
     export const startAfter=cursor=>({kind:'cursor',cursor});
@@ -18,11 +19,12 @@ export async function memoryServices(exports) {
     export const serverTimestamp=()=>new Date('2026-10-02T15:00:00Z');
     export const getDocs=async target=>{
       state.queries.push(target); const constraints=target.constraints||[];
+      const fieldValue=(row,field)=>field==='__name__'?row.id:row.data()[field];
       let rows=[...state.data].filter(([path])=>path.startsWith(target.path+'/')&&path.split('/').length===target.path.split('/').length+1).map(([path])=>snapshot({path,id:path.split('/').at(-1)}));
-      for(const c of constraints.filter(c=>c.kind==='where'))rows=rows.filter(row=>{const value=row.data()[c.field];if(c.op==='==')return value===c.value;if(c.op==='in')return c.value.includes(value);if(c.op==='>=')return value>=c.value;if(c.op==='<')return value<c.value;throw Error('Filtro no soportado en QA');});
+      for(const c of constraints.filter(c=>c.kind==='where'))rows=rows.filter(row=>{const value=fieldValue(row,c.field);if(c.op==='==')return value===c.value;if(c.op==='in')return c.value.includes(value);if(c.op==='>=')return value>=c.value;if(c.op==='<')return value<c.value;throw Error('Filtro no soportado en QA');});
       const orders=constraints.filter(c=>c.kind==='order');
-      const compare=(a,b)=>{for(const c of orders){const left=a.data()[c.field],right=b.data()[c.field];const result=left>right?1:left<right?-1:0;if(result)return c.direction==='desc'?-result:result;}return orders.at(-1)?.direction==='desc'?b.id.localeCompare(a.id):a.id.localeCompare(b.id);};
-      if(orders.length){rows=rows.filter(row=>orders.every(c=>row.data()[c.field]!=null)).sort(compare);}
+      const compare=(a,b)=>{for(const c of orders){const left=fieldValue(a,c.field),right=fieldValue(b,c.field);const result=left>right?1:left<right?-1:0;if(result)return c.direction==='desc'?-result:result;}return orders.at(-1)?.direction==='desc'?b.id.localeCompare(a.id):a.id.localeCompare(b.id);};
+      if(orders.length){rows=rows.filter(row=>orders.every(c=>fieldValue(row,c.field)!=null)).sort(compare);}
       const cursor=constraints.find(c=>c.kind==='cursor');if(cursor)rows=rows.filter(row=>compare(row,cursor.cursor)>0);
       const count=constraints.find(c=>c.kind==='limit')?.count;if(count!=null)rows=rows.slice(0,count);
       return {docs:rows,size:rows.length};

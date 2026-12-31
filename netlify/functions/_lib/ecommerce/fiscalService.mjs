@@ -1,7 +1,8 @@
 import { adminGetDocument, adminPatchDocument } from "../firestoreAdminRest.mjs";
+import { normalizeBilling } from "./channelService.mjs";
 import { arcaEnvironment } from "../arca/config.mjs";
 import { assertValidCuit } from "../arca/cuit.mjs";
-import { buildAuthorizationPlan } from "../arca/authorizationPlan.mjs";
+import { buildAuthorizationPlan, resolveVoucherType } from "../arca/authorizationPlan.mjs";
 import {
   ensurePendingInvoice,
   syncInvoiceToSale,
@@ -70,6 +71,20 @@ export async function resolveEcommerceReceiver({ cuit = "" } = {}, options = {})
   if (!/^\d{2}-?\d{8}-?\d$/.test(cuit.trim())) throw commerceError("ecommerce-receiver-cuit-invalid", "Ingresá un CUIT válido o dejalo vacío.", 400);
   const digits = cuit.replace(/\D/g, "");
   return receiverForCuit(digits, options);
+}
+
+export function assertRequestedInvoiceClass(billing, receiver, env = process.env) {
+  if (!["A", "B"].includes(billing?.requestedClass)) return;
+  const { voucherClass } = resolveVoucherType({
+    issuerVatCondition: env.ARCA_ISSUER_VAT_CONDITION,
+    receiverVatConditionId: receiver.vatConditionId,
+  });
+  if (billing.requestedClass === "B" && voucherClass !== "B") {
+    throw commerceError("ecommerce-invoice-class-changed", "La clase del comprobante cambió.", 409);
+  }
+  if (billing.requestedClass === "A" && voucherClass !== "A") {
+    throw commerceError("ecommerce-invoice-a-unavailable", "El CUIT ingresado no admite Factura A.", 409);
+  }
 }
 
 function assertProductionPrepareGate(env = process.env) {
@@ -151,11 +166,23 @@ export async function prepareEcommerceInvoiceFiscal({
   const sale = saleSnapshot?.data ? { ...saleSnapshot.data, id: saleId } : null;
   assertPaidEcommerceOperation({ order, payment, sale, idempotencyKey: stableKey });
 
-  const receiver = await resolveEcommerceReceiver({ cuit: receiverCuit }, {
+  const effectiveCuit = order.channelId ? order.billing?.cuit || "" : receiverCuit;
+  const resolvedReceiver = await resolveEcommerceReceiver({ cuit: effectiveCuit }, {
     env,
     getTaxpayerFn,
     inferReceiverFn,
   });
+  assertRequestedInvoiceClass(order.billing, resolvedReceiver, env);
+  const receiver = { ...resolvedReceiver };
+  if (order.channelId && order.billing?.mode === "fiscal") {
+    receiver.name = order.billing.name;
+    receiver.address = order.billing.address;
+  } else if (order.channelId && order.billing?.documentNumber) {
+    const billing = normalizeBilling(order.billing);
+    receiver.documentType = billing.documentType;
+    receiver.documentNumber = billing.documentNumber;
+    receiver.anonymousConsumerFinal = false;
+  }
 
   const invoiceResult = await ensureInvoiceFn({
     sourceType: "ecommerce",

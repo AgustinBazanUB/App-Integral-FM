@@ -15,6 +15,7 @@ import {
 import { CustomerHistory, CustomerSegments, LoyaltyConfiguration } from "../customers/CustomerInsights";
 import { listCustomerPage } from "../customers/crmService";
 import { normalizedRole } from "../permissions";
+import CustomerExportModal from "../customers/CustomerExportModal";
 import CustomerImportModal from "../customers/CustomerImportModal";
 import {
   customerDisplayName,
@@ -100,6 +101,7 @@ export default function LoyalCustomersPage() {
   const { profile } = useAuth();
   const canEditCustomers = can(profile, "loyal-customers", "edit");
   const canCreateCustomers = can(profile, "loyal-customers", "create") || canEditCustomers;
+  const canExportCustomers = can(profile, "loyal-customers", "export") || can(profile, "loyal-customers", "viewSensitive");
   const canManageZones = canEditCustomers || can(profile, "loyal-customers", "admin");
   const customersResult = useAsyncData(() => listCustomerPage(profile), [profile.id]);
   const [extraCustomers, setExtraCustomers] = useState([]);
@@ -112,6 +114,7 @@ export default function LoyalCustomersPage() {
   const [search, setSearch] = useState("");
   const [customerOpen, setCustomerOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const [customerForm, setCustomerForm] = useState(blankCustomer);
   const [customerLookup, setCustomerLookup] = useState("");
   const [customerBusy, setCustomerBusy] = useState(false);
@@ -147,6 +150,10 @@ export default function LoyalCustomersPage() {
   const handleImportedCustomers = async ({ created, updated = 0, skipped, conflicts = 0, invalid }) => {
     await refreshCustomers();
     setMessage(`Importación finalizada: ${created} creado(s), ${updated} completado(s), ${skipped} omitido(s), ${conflicts} conflicto(s) y ${invalid} inválido(s).`);
+  };
+
+  const handleExportedCustomers = ({ count, fileName }) => {
+    setMessage(`Exportación lista: ${count} cliente(s) descargado(s) en ${fileName}.`);
   };
 
   const saveCustomer = async () => {
@@ -266,23 +273,37 @@ export default function LoyalCustomersPage() {
         eyebrow="CRM operativo"
         title="Clientes"
         description="Una única base de clientes, identificada principalmente por teléfono y alimentada también desde las ventas."
-        actions={tab === "customers" && canCreateCustomers
+        actions={tab === "customers" && (canCreateCustomers || canExportCustomers)
           ? (
             <div className="fm-customer-page-actions">
-              <Button data-olivia="customer.create" icon="UserPlus" onClick={openNewCustomer}>Nuevo cliente</Button>
-              <div className="fm-customer-import-help">
+              {canCreateCustomers ? (
+                <>
+                  <Button data-olivia="customer.create" icon="UserPlus" onClick={openNewCustomer}>Nuevo cliente</Button>
+                  <div className="fm-customer-import-help">
+                    <Button
+                      variant="secondary"
+                      icon="FileText"
+                      onClick={() => setImportOpen(true)}
+                      aria-describedby="customer-import-help"
+                    >
+                      Agregar Clientes
+                    </Button>
+                    <div id="customer-import-help" className="fm-customer-import-tooltip" role="tooltip">
+                      Importá un Excel generado por Flor Mía WhatsApp Sender. En la extensión: Contactos → elegí la etiqueta → Analizar → Exportar Excel. El archivo debe tener Telefono, Nombre y Apellido y Zona.
+                    </div>
+                  </div>
+                </>
+              ) : null}
+              {canExportCustomers ? (
                 <Button
+                  data-olivia="customer.export"
                   variant="secondary"
-                  icon="FileText"
-                  onClick={() => setImportOpen(true)}
-                  aria-describedby="customer-import-help"
+                  icon="Download"
+                  onClick={() => setExportOpen(true)}
                 >
-                  Agregar Clientes
+                  Exportar clientes
                 </Button>
-                <div id="customer-import-help" className="fm-customer-import-tooltip" role="tooltip">
-                  Importá un Excel generado por Flor Mía WhatsApp Sender. En la extensión: Contactos → elegí la etiqueta → Analizar → Exportar Excel. El archivo debe tener Telefono, Nombre y Apellido y Zona.
-                </div>
-              </div>
+              ) : null}
             </div>
           )
           : tab === "zones" && canManageZones
@@ -352,6 +373,14 @@ export default function LoyalCustomersPage() {
         profile={profile}
         zones={zones}
         onImported={handleImportedCustomers}
+      />
+
+      <CustomerExportModal
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+        profile={profile}
+        zones={zones}
+        onExported={handleExportedCustomers}
       />
 
       <Modal
