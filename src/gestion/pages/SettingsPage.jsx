@@ -527,7 +527,7 @@ export default function SettingsPage() {
 
               <div>
                 <div>
-                  <strong>WSFE</strong>
+                  <strong>WSFE · disponibilidad</strong>
                   <span>{stageMessage(
                     arcaState.result.wsfe,
                     arcaState.result.wsfe?.data
@@ -553,7 +553,7 @@ export default function SettingsPage() {
 
               <div>
                 <div>
-                  <strong>Padrón</strong>
+                  <strong>Padrón · disponibilidad</strong>
                   <span>{stageMessage(
                     arcaState.result.registry,
                     arcaState.result.registry?.data
@@ -562,6 +562,15 @@ export default function SettingsPage() {
                   )}</span>
                 </div>
                 {stageBadge(arcaState.result.registry)}
+              </div>
+
+              <div>
+                <div>
+                  <strong>Padrón · consulta del emisor</strong>
+                  <span>{stageMessage(arcaState.result.registryIssuer,
+                    arcaState.result.registryIssuer?.data?.active ? "Emisor activo confirmado en homologación" : "Sin confirmar")}</span>
+                </div>
+                {stageBadge(arcaState.result.registryIssuer)}
               </div>
 
               <div>

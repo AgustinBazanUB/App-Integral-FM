@@ -39,6 +39,33 @@ async function preflightStage(name, operation) {
   }
 }
 
+export function serverStatus(data) {
+  return [data.appServer, data.dbServer, data.authServer]
+    .every(value => String(value).toUpperCase() === "OK") ? "ok" : "error";
+}
+
+// A successful dummy says nothing about the right to represent this issuer.
+export async function checkRegistryIssuer(env, lookup = getTaxpayer) {
+  if (arcaEnvironment(env).id !== "homologation") {
+    throw Object.assign(new Error("Sólo homologación."), { code: "homologation-only" });
+  }
+  try {
+    const { issuerCuit } = loadArcaPublicConfig(env, { requirePointOfSale: false });
+    const result = await lookup(issuerCuit, { env });
+    const active = result.found === true && result.keyStatus === "ACTIVO";
+    return {
+      status: active ? "ok" : "error",
+      data: { found: result.found === true, active },
+      error: active ? null : { code: "arca-issuer-not-active", message: "El padrón no confirmó al emisor activo." },
+    };
+  } catch (error) {
+    const code = ["soap:Server", "soap:Client"].includes(error.code) ? error.code : safeError(error).code;
+    return { status: "error", data: null, error: {
+      code, message: "No se pudo comprobar el emisor. Revisá el ticket de padrón y la representación en WSASS.",
+    } };
+  }
+}
+
 async function runDiagnostics() {
   const environment = arcaEnvironment(process.env).id;
   if (environment !== "homologation") {
@@ -55,6 +82,7 @@ async function runDiagnostics() {
     configuration,
     wsfe: { status: "pending", data: null, error: null },
     pointOfSale: { status: "pending", data: null, error: null },
+    registryIssuer: { status: "pending", data: null, error: null },
     registry: { status: "pending", data: null, error: null },
     firebaseAdmin: {
       oauth: { status: "pending", error: null },
@@ -64,7 +92,7 @@ async function runDiagnostics() {
 
   try {
     diagnostics.wsfe.data = await wsfeDummy({ env: process.env });
-    diagnostics.wsfe.status = "ok";
+    diagnostics.wsfe.status = serverStatus(diagnostics.wsfe.data);
   } catch (error) {
     diagnostics.wsfe.status = "error";
     diagnostics.wsfe.error = safeError(error);
@@ -82,11 +110,11 @@ async function runDiagnostics() {
     diagnostics.pointOfSale.status = diagnostics.pointOfSale.data.found ? "ok" : "error";
     if (!diagnostics.pointOfSale.data.found) {
       diagnostics.pointOfSale.error = {
-        code: "arca-point-of-sale-not-found",
+        code: points.errors.length ? "arca-wsfe-query-error" : "arca-point-of-sale-not-found",
         status: null,
         causeCode: null,
         message: points.errors.length
-          ? `WSFE devolvió el código ${points.errors[0].code}. Revisá la autorización del certificado para el CUIT emisor.`
+          ? `WSFE devolvió el código ${points.errors[0].code}. Verificá el ticket de WSFE y la representación del emisor.`
           : !config.pointOfSale
             ? `Falta elegir punto de venta. ARCA devolvió ${points.points.map(p => p.number).join(", ") || "ninguno"}.`
             : `ARCA no devolvió el punto de venta ${config.pointOfSale} como habilitado.`,
@@ -105,11 +133,13 @@ async function runDiagnostics() {
       authServer: registry.authServer,
       endpoint: registry.endpoint?.includes("afip.gov.ar") ? "official-legacy" : "arca-current",
     };
-    diagnostics.registry.status = "ok";
+    diagnostics.registry.status = serverStatus(diagnostics.registry.data);
   } catch (error) {
     diagnostics.registry.status = "error";
     diagnostics.registry.error = safeError(error);
   }
+
+  diagnostics.registryIssuer = await checkRegistryIssuer(process.env);
 
   try {
     await firebaseAdminAccessToken({ env: process.env, forceRefresh: true });
@@ -136,6 +166,7 @@ async function runDiagnostics() {
     diagnostics.wsfe.status,
     diagnostics.pointOfSale.status,
     diagnostics.registry.status,
+    diagnostics.registryIssuer.status,
     diagnostics.firebaseAdmin.oauth.status,
     diagnostics.firebaseAdmin.firestoreRead.status,
   ].every((status) => status === "ok");
