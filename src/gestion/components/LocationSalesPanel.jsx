@@ -1,3 +1,4 @@
+import { supportsThermalInvoice } from "../../shared/arcaSourceType.mjs";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Badge,
@@ -251,24 +252,26 @@ export default function LocationSalesPanel({ profile, location, products = [] })
   const detailTicket = ticketStatus(detail || {});
   const detailInvoice = fiscalState.invoice || null;
 
-  const fetchDetailPdf = async (disposition = "inline") => fetchArcaInvoicePdf({
+  const canPrint58 = detail && supportsThermalInvoice(arcaSourceTypeForSale(detail), detailInvoice?.documentKind);
+  const fetchDetailPdf = async (disposition = "inline", print58 = false) => fetchArcaInvoicePdf({
     saleId: detail.id,
     sourceType: arcaSourceTypeForSale(detail),
     invoiceId: detailInvoice?.id || detail.fiscalInvoiceId || null,
-    disposition,
+    disposition, print58,
   });
 
-  const viewInvoicePdf = async () => {
+  const viewInvoicePdf = async (print58 = false) => {
     if (!detail || !detailInvoice) return;
     const previewWindow = window.open("", "_blank");
     setDocumentState({ busy: true, error: "", success: "" });
     try {
-      const { blob } = await fetchDetailPdf("inline");
+      if (!previewWindow) throw new Error("Permití ventanas emergentes para abrir el PDF.");
+      previewWindow.opener = null;
+      const { blob } = await fetchDetailPdf("inline", print58);
       const url = URL.createObjectURL(blob);
-      if (previewWindow) previewWindow.location.href = url;
-      else window.open(url, "_blank");
+      if (!previewWindow.closed) previewWindow.location.replace(url);
       window.setTimeout(() => URL.revokeObjectURL(url), 120000);
-      setDocumentState({ busy: false, error: "", success: "" });
+      setDocumentState({ busy: false, error: "", success: print58 ? "En el visor usá Ctrl+P, papel de 58 mm y tamaño real (100 %)." : "" });
     } catch (error) {
       previewWindow?.close();
       setDocumentState({ busy: false, error: error.message, success: "" });
@@ -441,7 +444,8 @@ export default function LocationSalesPanel({ profile, location, products = [] })
                       {documentState.error ? <Toast tone="error">{documentState.error}</Toast> : null}
                       {documentState.success ? <Toast tone="success">{documentState.success}</Toast> : null}
                       <div className="fm-dialog-actions">
-                        <Button type="button" variant="secondary" loading={documentState.busy} disabled={!detailInvoice.pdf?.ready || documentState.busy} onClick={viewInvoicePdf}>Ver factura</Button>
+                        <Button type="button" variant="secondary" loading={documentState.busy} disabled={!detailInvoice.pdf?.ready || documentState.busy} onClick={() => viewInvoicePdf()}>Ver factura</Button>
+                        {canPrint58 && <Button type="button" variant="secondary" icon="Printer" disabled={!detailInvoice.pdf?.ready || documentState.busy} onClick={() => viewInvoicePdf(true)}>Imprimir 58 mm</Button>}
                         <Button type="button" variant="secondary" loading={documentState.busy} disabled={!detailInvoice.pdf?.ready || documentState.busy} onClick={downloadInvoicePdf}>Descargar PDF</Button>
                         <Button type="button" loading={documentState.busy} disabled={!detailInvoice.pdf?.ready || documentState.busy} onClick={shareInvoicePdf}>Compartir / reenviar</Button>
                       </div>

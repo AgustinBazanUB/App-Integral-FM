@@ -266,6 +266,7 @@ export async function fetchArcaInvoicePdf({
   sourceType,
   invoiceId = null,
   disposition = "inline",
+  print58 = false,
 }) {
   return arcaDocumentPost({
     mode: "pdf",
@@ -273,6 +274,7 @@ export async function fetchArcaInvoicePdf({
     sourceType,
     sourceId: saleId,
     disposition,
+    print58: print58 && disposition === "inline",
   }, { expectPdf: true });
 }
 

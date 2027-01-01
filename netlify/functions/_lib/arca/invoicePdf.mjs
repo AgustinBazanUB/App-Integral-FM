@@ -1,139 +1,55 @@
+import { supportsThermalInvoice } from "../../../../src/shared/arcaSourceType.mjs";
 import { buildArcaQrPayload, qrMatrix } from "./invoiceQr.mjs";
+import { invoiceLogo } from "./invoiceLogo.mjs";
 
-const PAGE_WIDTH = 595;
-const PAGE_HEIGHT = 842;
+import {
+  money, dmy, ymd, wrap, commandText, commandLine, commandRect, assemblePdf,
+  issuerVatLabel, receiverVatLabel, receiverDocumentLabel, drawQr,
+} from "./invoicePdfDrawing.mjs";
+import { renderThermal } from "./invoiceThermal.mjs";
 
-function cleanText(value) {
-  return String(value ?? "")
-    .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[\u201C\u201D]/g, '"')
-    .replace(/[\u2013\u2014]/g, "-")
-    .replace(/[^\u0009\u000A\u000D\u0020-\u00FF]/g, "?");
-}
-
-function pdfString(value) {
-  return cleanText(value).replace(/([\\()])/g, "\\$1").replace(/\r?\n/g, " ");
-}
-
-function money(value) {
-  return Number(value || 0).toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
-
-function ymd(value) {
-  const date = value ? new Date(value) : null;
-  if (!date || Number.isNaN(date.valueOf())) return "";
-  return [date.getUTCFullYear(), String(date.getUTCMonth() + 1).padStart(2, "0"), String(date.getUTCDate()).padStart(2, "0")].join("-");
-}
-
-function dmy(value) {
-  const key = /^\d{8}$/.test(String(value || ""))
-    ? `${String(value).slice(0, 4)}-${String(value).slice(4, 6)}-${String(value).slice(6, 8)}`
-    : String(value || "");
-  const date = key ? new Date(`${key}T12:00:00Z`) : null;
-  return date && !Number.isNaN(date.valueOf())
-    ? `${String(date.getUTCDate()).padStart(2, "0")}/${String(date.getUTCMonth() + 1).padStart(2, "0")}/${date.getUTCFullYear()}`
-    : key;
-}
-
-function wrap(value, max = 72) {
-  const words = cleanText(value).split(/\s+/).filter(Boolean);
-  const lines = [];
-  let line = "";
-  for (const word of words) {
-    const candidate = line ? `${line} ${word}` : word;
-    if (candidate.length <= max) line = candidate;
-    else {
-      if (line) lines.push(line);
-      line = word;
+function issuerHeader(issuer) {
+  const fields = [
+    ["Razón social:", 101, issuer.legalName],
+    ["Dirección fiscal:", 111, issuer.fiscalAddress],
+    ["Dirección comercial:", 130, issuer.commercialAddress],
+  ];
+  for (const size of [8, 7.5, 7]) {
+    let y = 793;
+    let header = "";
+    for (const [label, x, value] of fields) {
+      if (!value) continue;
+      header += commandText(39, y, 8, label, true);
+      const lines = wrap(value, 217, size, 256 - x);
+      lines.forEach((line, index) => {
+        header += commandText(index ? 39 : x, y, size, line);
+        y -= 10;
+      });
+      y -= 3;
     }
+    if (y >= 702) return header;
   }
-  if (line) lines.push(line);
-  return lines.length ? lines : [""];
-}
-
-function commandText(x, y, size, value, bold = false) {
-  return `BT /${bold ? "F2" : "F1"} ${size} Tf ${x} ${y} Td (${pdfString(value)}) Tj ET\n`;
-}
-
-function commandLine(x1, y1, x2, y2, width = 0.7) {
-  return `${width} w ${x1} ${y1} m ${x2} ${y2} l S\n`;
-}
-
-function commandRect(x, y, width, height, fill = false) {
-  return `${x} ${y} ${width} ${height} re ${fill ? "f" : "S"}\n`;
-}
-
-function latin1Buffer(value) {
-  return Buffer.from(cleanText(value), "latin1");
-}
-
-function assemblePdf(pageStreams) {
-  const objects = new Map();
-  const pageRefs = pageStreams.map((_, index) => 5 + index * 2);
-  objects.set(1, Buffer.from("<< /Type /Catalog /Pages 2 0 R >>", "ascii"));
-  objects.set(2, Buffer.from(`<< /Type /Pages /Kids [${pageRefs.map((ref) => `${ref} 0 R`).join(" ")}] /Count ${pageRefs.length} >>`, "ascii"));
-  objects.set(3, Buffer.from("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>", "ascii"));
-  objects.set(4, Buffer.from("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>", "ascii"));
-
-  pageStreams.forEach((stream, index) => {
-    const pageObject = 5 + index * 2;
-    const contentObject = pageObject + 1;
-    const content = latin1Buffer(stream);
-    objects.set(pageObject, Buffer.from(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_WIDTH} ${PAGE_HEIGHT}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${contentObject} 0 R >>`, "ascii"));
-    objects.set(contentObject, Buffer.concat([
-      Buffer.from(`<< /Length ${content.length} >>\nstream\n`, "ascii"),
-      content,
-      Buffer.from("\nendstream", "ascii"),
-    ]));
+  throw Object.assign(new Error("Los datos del emisor exceden el espacio del encabezado del PDF."), {
+    code: "arca-pdf-issuer-address-too-long", status: 409,
   });
-
-  const maxObject = Math.max(...objects.keys());
-  const chunks = [Buffer.from("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n", "binary")];
-  const offsets = Array(maxObject + 1).fill(0);
-  let offset = chunks[0].length;
-  for (let id = 1; id <= maxObject; id += 1) {
-    const body = objects.get(id);
-    if (!body) throw new Error(`Objeto PDF faltante: ${id}`);
-    offsets[id] = offset;
-    const chunk = Buffer.concat([Buffer.from(`${id} 0 obj\n`, "ascii"), body, Buffer.from("\nendobj\n", "ascii")]);
-    chunks.push(chunk);
-    offset += chunk.length;
-  }
-  const xrefOffset = offset;
-  let xref = `xref\n0 ${maxObject + 1}\n0000000000 65535 f \n`;
-  for (let id = 1; id <= maxObject; id += 1) xref += `${String(offsets[id]).padStart(10, "0")} 00000 n \n`;
-  xref += `trailer\n<< /Size ${maxObject + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
-  chunks.push(Buffer.from(xref, "ascii"));
-  return Buffer.concat(chunks);
 }
 
-function issuerVatLabel(value) {
-  const normalized = String(value || "").trim().toLowerCase();
-  if (normalized === "responsable_inscripto") return "Responsable Inscripto";
-  return String(value || "").replaceAll("_", " ");
+function amount(x, y, value, size = 9, bold = false) {
+  const label = money(Math.abs(value || 0));
+  // Tabular figures in Helvetica: digits 556, periods and commas 278 units.
+  const width = label.replace(/[.,]/g, "").length * 0.556 + (label.match(/[.,]/g) || []).length * 0.278;
+  const fontSize = Math.min(size, Math.floor(580 / width) / 10);
+  const start = Number((x + 61 - width * fontSize).toFixed(2));
+  return commandText(value < 0 ? x - 11 : x - 5, y, size, value < 0 ? "- $" : "$", bold)
+    + commandText(start, y, fontSize, label, bold);
 }
 
-function receiverVatLabel(id) {
-  return ({
-    1: "Responsable Inscripto",
-    4: "IVA Sujeto Exento",
-    5: "Consumidor Final",
-    6: "Responsable Monotributo",
-    7: "Sujeto No Categorizado",
-    13: "Monotributista Social",
-    15: "IVA No Alcanzado",
-    16: "Monotributista Trabajador Independiente Promovido",
-  })[Number(id)] || `Condición ${id || "-"}`;
-}
-
-function receiverDocumentLabel(type, number) {
-  const docType = Number(type || 0);
-  const docNumber = String(number || "").replace(/\D/g, "");
-  if (docType === 80) return `CUIT · ${docNumber || "-"}`;
-  if (docType === 86) return `CUIL · ${docNumber || "-"}`;
-  if (docType === 96) return `DNI · ${docNumber || "-"}`;
-  if (docType === 99) return "Consumidor Final";
-  return `${docType || "Documento"} · ${docNumber || "-"}`;
+function tableHeader(y) {
+  return commandText(39, y, 9, "Cantidad", true)
+    + commandText(100, y, 9, "Detalle", true)
+    + commandText(362, y, 9, "P. Unitario", true)
+    + commandText(477, y, 9, "Subtotal", true)
+    + commandLine(35, y - 11, 560, y - 11);
 }
 
 function requiredIssuer(env = {}) {
@@ -157,7 +73,7 @@ function requiredIssuer(env = {}) {
     error.missing = missing;
     throw error;
   }
-  return issuer;
+  return { ...issuer, header: issuerHeader(issuer) };
 }
 
 export function inspectInvoicePdfReadiness(env = {}) {
@@ -169,7 +85,7 @@ export function inspectInvoicePdfReadiness(env = {}) {
   }
 }
 
-export function buildInvoicePdf({ invoice, env = {} } = {}) {
+export function buildInvoicePdf({ invoice, env = {}, print58 = false } = {}) {
   if (!invoice || invoice.status !== "authorized") {
     const error = new Error("Sólo se puede generar el PDF de una factura autorizada.");
     error.code = "arca-pdf-invoice-not-authorized";
@@ -200,14 +116,64 @@ export function buildInvoicePdf({ invoice, env = {} } = {}) {
     receiverDocumentNumber: auth.receiverDocument?.documentNumber ?? receiver.documentNumber,
     cae: auth.cae,
   });
-  const matrix = qrMatrix(qr.url);
+  const thermal = print58 === true && supportsThermalInvoice(invoice.sourceType, invoice.documentKind);
+  const result = renderInvoiceLayout({
+    invoice, issuer, issueDate, qrText: qr.url, thermal,
+    issuerCuit: invoice.issuerCuit || env.ARCA_ISSUER_CUIT,
+  });
+  return { ...result, qrUrl: qr.url };
+}
+
+// The offline sample shares only the drawing code. No request can select a
+// different QR, issuer or authorization path in buildInvoicePdf.
+export function buildInvoiceSample({ invoice, env, issueDate, thermal = false }) {
+  return renderInvoiceLayout({
+    invoice, issuer: requiredIssuer(env), issueDate, issuerCuit: env.ARCA_ISSUER_CUIT, thermal,
+    qrText: "FLOR MIA - QR FICTICIO - SIN VALIDEZ FISCAL", sample: true,
+  });
+}
+
+function renderInvoiceLayout({ invoice, issuer, issueDate, issuerCuit, qrText, thermal, sample = false }) {
+  const auth = invoice.authorization || {};
+  const sale = invoice.saleSnapshot || {};
+  const receiver = invoice.receiverSnapshot || {};
+  const fiscal = auth.fiscal || {};
+  const matrix = qrMatrix(qrText);
   const voucherClass = String(auth.voucherClass || "").toUpperCase();
   const documentTitle = invoice.documentKind === "credit_note" ? "Nota de crédito" : "Factura";
   const voucherCode = String(auth.voucherType || "").padStart(2, "0");
-  const issuerCuit = String(invoice.issuerCuit || env.ARCA_ISSUER_CUIT || "").replace(/\D/g, "");
+  issuerCuit = String(issuerCuit || "").replace(/\D/g, "");
   const displayedCuit = issuerCuit.length === 11
     ? `${issuerCuit.slice(0, 2)}-${issuerCuit.slice(2, 10)}-${issuerCuit.slice(10)}`
     : issuerCuit;
+  const customerName = receiver.name || sale.customer?.name || (Number(receiver.vatConditionId) === 5 ? "A CONSUMIDOR FINAL" : "NR");
+  const docType = auth.receiverDocument?.documentType ?? receiver.documentType;
+  const docNumber = auth.receiverDocument?.documentNumber ?? receiver.documentNumber;
+  const filename = `${invoice.documentKind === "credit_note" ? "Nota_de_credito" : "Factura"}_${voucherClass || "ARCA"}_${String(auth.pointOfSale || "").padStart(5, "0")}-${String(auth.voucherNumber || "").padStart(8, "0")}.pdf`;
+  const items = Array.isArray(sale.items) ? sale.items : [];
+  const fiscalProducts = Array.isArray(invoice.productFiscalSnapshot) ? invoice.productFiscalSnapshot : [];
+  const vatRateByProduct = new Map(fiscalProducts.map((product) => [String(product.productId || ""), product.arcaVatRate]));
+  const rows = items.map(item => {
+    const rate = vatRateByProduct.get(String(item.productId || ""));
+    const rateLabel = rate == null || !Number.isFinite(Number(rate))
+      ? ""
+      : ` (IVA ${Number(rate).toLocaleString("es-AR", { maximumFractionDigits: 1 })}%)`;
+    return { item, rateLabel, value: item.subtotal };
+  });
+  for (const discount of Array.isArray(sale.discounts) ? sale.discounts : []) {
+    if (Number(discount?.amountApplied) > 0) {
+      rows.push({ discount: discount.name || "Descuento aplicado", value: -discount.amountApplied });
+    }
+  }
+
+  if (thermal) {
+    const pdf = renderThermal({
+      issuer, displayedCuit, issueDate, customerName, docType, docNumber, voucherCode, voucherClass,
+      invoice, rows, matrix, sample,
+    });
+    return { pdf, filename: "Ticket_58mm_" + filename };
+  }
+
   const pages = [];
   let stream = "";
   const pushPage = () => {
@@ -221,37 +187,20 @@ export function buildInvoicePdf({ invoice, env = {} } = {}) {
   stream += commandRect(263, 740, 69, 70);
   stream += commandText(285, 770, 34, voucherClass || "-", true);
   stream += commandText(275, 750, 9, `Código ${voucherCode}`);
-  stream += commandText(39, 790, 8, "Razón social:", true);
-  stream += commandText(101, 790, 8, issuer.legalName);
-  if (issuer.fiscalAddress) {
-    stream += commandText(39, 773, 8, "Dirección fiscal:", true);
-    stream += commandText(111, 773, 8, issuer.fiscalAddress);
-  }
-  stream += commandText(39, 755, 8, "Dirección comercial:", true);
-  const addressLines = wrap(issuer.commercialAddress, 28);
-  if (addressLines.length > 3) {
-    const error = new Error("El domicilio comercial excede el espacio disponible en el encabezado del PDF.");
-    error.code = "arca-pdf-issuer-address-too-long";
-    error.status = 409;
-    throw error;
-  }
-  addressLines.forEach((line, index) => {
-    stream += commandText(index ? 39 : 130, 755 - index * 13, 8, line);
-  });
+  stream += issuer.header;
+  stream += invoiceLogo();
   stream += commandText(39, 705, 8, "Condición de IVA:", true);
   stream += commandText(117, 705, 8, issuerVatLabel(issuer.vatCondition));
-  stream += commandText(394, 790, invoice.documentKind === "credit_note" ? 10 : 12, documentTitle.toUpperCase(), true);
-  stream += commandText(394, 774, 8, `PV: ${String(auth.pointOfSale || "").padStart(5, "0")} - N° ${String(auth.voucherNumber || "").padStart(8, "0")}`, true);
-  stream += commandText(394, 757, 8, `Fecha Emisión: ${dmy(issueDate)}`, true);
-  stream += commandText(394, 740, 8, `CUIT: ${displayedCuit}`, true);
-  stream += commandText(394, 723, 8, `Ingresos Brutos: ${issuer.grossIncome}`, true);
-  stream += commandText(394, 706, 8, `Inicio de Actividades: ${issuer.activityStart}`, true);
+  stream += commandText(353, 790, invoice.documentKind === "credit_note" ? 10 : 12, documentTitle.toUpperCase(), true);
+  stream += commandText(353, 774, 8, `PV: ${String(auth.pointOfSale || "").padStart(5, "0")} - N° ${String(auth.voucherNumber || "").padStart(8, "0")}`, true);
+  stream += commandText(353, 757, 8, `Fecha Emisión: ${dmy(issueDate)}`, true);
+  stream += commandText(353, 740, 8, `CUIT: ${displayedCuit}`, true);
+  stream += commandText(353, 723, 8, `Ingresos Brutos: ${issuer.grossIncome}`, true);
+  stream += commandText(353, 706, 8, `Inicio de Actividades: ${issuer.activityStart}`, true);
 
-  const customerName = receiver.name || sale.customer?.name || (Number(receiver.vatConditionId) === 5 ? "A CONSUMIDOR FINAL" : "NR");
-  const docType = auth.receiverDocument?.documentType ?? receiver.documentType;
-  const docNumber = auth.receiverDocument?.documentNumber ?? receiver.documentNumber;
   stream += commandText(39, 673, 8, "Razón social:", true);
-  stream += commandText(110, 673, 8, customerName);
+  const nameLines = wrap(customerName, 188, 8);
+  stream += commandText(110, 673, 8, nameLines.length === 1 ? customerName : "Ver razón social debajo");
   stream += commandText(39, 655, 8, "Cond. de IVA:", true);
   stream += commandText(110, 655, 8, receiverVatLabel(receiver.vatConditionId || auth.receiverVatConditionId));
   stream += commandText(39, 637, 8, "Documento:", true);
@@ -267,89 +216,71 @@ export function buildInvoicePdf({ invoice, env = {} } = {}) {
     stream += commandText(361, 637, 8, sale.locationName);
   }
 
+  const nameDetails = nameLines.length > 1 ? wrap("Razón social: " + customerName, 515, 8) : [];
+  nameDetails.forEach((line, index) => {
+    stream += commandText(39, 619 - index * 10, 8, line);
+  });
+  const extraHeight = Math.max(0, nameDetails.length - 1) * 10;
   if (invoice.documentKind === "credit_note") {
     const original=invoice.associatedInvoice?.authorization || {};
-    stream += commandText(39, 609, 9, `Factura asociada: ${original.voucherClass || ""} ${String(original.pointOfSale || "").padStart(5,"0")}-${String(original.voucherNumber || "").padStart(8,"0")}`, true);
-    stream += commandText(39, 593, 8, "Anulación total de la venta original.");
+    stream += commandText(39, 605 - extraHeight, 9, `Factura asociada: ${original.voucherClass || ""} ${String(original.pointOfSale || "").padStart(5,"0")}-${String(original.voucherNumber || "").padStart(8,"0")}`, true);
+    stream += commandText(39, 589 - extraHeight, 8, "Anulación total de la venta original.");
   }
-  stream += commandText(39, 500, 9, "Cantidad", true);
-  stream += commandText(100, 500, 9, "Detalle", true);
-  stream += commandText(362, 500, 9, "P. Unitario", true);
-  stream += commandText(477, 500, 9, "Subtotal", true);
-  stream += commandLine(35, 489, 560, 489);
-  let y = 470;
-
-  const items = Array.isArray(sale.items) ? sale.items : [];
-  const fiscalProducts = Array.isArray(invoice.productFiscalSnapshot) ? invoice.productFiscalSnapshot : [];
-  const vatRateByProduct = new Map(fiscalProducts.map((product) => [String(product.productId || ""), product.arcaVatRate]));
-  for (const item of items) {
-    const rate = vatRateByProduct.get(String(item.productId || ""));
-    const rateLabel = rate == null || !Number.isFinite(Number(rate))
-      ? ""
-      : ` (IVA ${Number(rate).toLocaleString("es-AR", { maximumFractionDigits: 1 })}%)`;
-    const descriptionLines = wrap(`${item.name || item.productName || "Producto"}${rateLabel}`, 43);
-    if (y - (descriptionLines.length - 1) * 12 < 320) {
-      stream += commandText(39, 275, 8, "Continúa en la página siguiente.");
-      pushPage();
-      stream += commandText(39, 790, 10, `${issuer.legalName} · ${documentTitle} ${voucherClass} ${auth.pointOfSale}-${auth.voucherNumber}`, true);
-      stream += commandLine(35, 776, 560, 776);
-      stream += commandText(39, 755, 9, "Cantidad", true);
-      stream += commandText(100, 755, 9, "Detalle", true);
-      stream += commandText(362, 755, 9, "P. Unitario", true);
-      stream += commandText(477, 755, 9, "Subtotal", true);
-      stream += commandLine(35, 744, 560, 744);
-      y = 725;
-    }
-    stream += commandText(58, y, 9, String(item.qty || 0));
-    descriptionLines.forEach((line, index) => {
-      stream += commandText(100, y - index * 12, index ? 8 : 9, line);
-    });
-    stream += commandText(362, y, 9, `$ ${money(item.unitPrice)}`);
-    stream += commandText(477, y, 9, `$ ${money(item.subtotal)}`);
-    y -= 22 + (descriptionLines.length - 1) * 12;
+  // Keep a line for the discount and reserve space for totals, B transparency and QR.
+  for (const row of rows) {
+    const description = row.item
+      ? (row.item.name || row.item.productName || "Producto") + row.rateLabel
+      : "Descuento: " + row.discount;
+    row.lines = wrap(description, 250);
   }
-
-  const appliedDiscounts = Array.isArray(sale.discounts)
-    ? sale.discounts.filter((discount) => Number(discount?.amountApplied || 0) > 0)
-    : [];
-  for (const discount of appliedDiscounts) {
-    const labelLines = wrap(`Descuento: ${discount.name || "Descuento aplicado"}`, 43);
-    if (y - (labelLines.length - 1) * 12 < 320) {
-      pushPage();
-      stream += commandText(39, 790, 10, `${issuer.legalName} · ${documentTitle} ${voucherClass} ${auth.pointOfSale}-${auth.voucherNumber}`, true);
-      stream += commandLine(35, 776, 560, 776);
-      y = 725;
-    }
-    labelLines.forEach((line, index) => {
-      stream += commandText(100, y - index * 12, index ? 8 : 9, line);
-    });
-    stream += commandText(477, y, 9, `- $ ${money(discount.amountApplied)}`);
-    y -= 22 + (labelLines.length - 1) * 12;
-  }
-
-  if (y < 320) {
+  const firstHeader = invoice.documentKind === "credit_note" ? 566 - extraHeight : 590 - extraHeight;
+  stream += tableHeader(firstHeader);
+  let y = firstHeader - 30;
+  const bottom = 308;
+  const continuationHeight = 10;
+  const wrappedHeight = rows.reduce((height, row) => height + (row.lines.length - 1) * continuationHeight, 0);
+  const available = Math.floor((y - bottom - wrappedHeight) / Math.max(1, rows.length - 1));
+  const pitch = available < 15 ? 22 : Math.min(22, available);
+  const nextPage = () => {
+    stream += commandText(39, 275, 8, "Continúa en la página siguiente.");
     pushPage();
     stream += commandText(39, 790, 10, `${issuer.legalName} · ${documentTitle} ${voucherClass} ${auth.pointOfSale}-${auth.voucherNumber}`, true);
     stream += commandLine(35, 776, 560, 776);
-    y = 700;
+    stream += tableHeader(755);
+    y = 725;
+  };
+  for (const { item, lines, value } of rows) {
+    if (y - (lines.length - 1) * continuationHeight < bottom) nextPage();
+    if (item) {
+      stream += commandText(56, y, 9, String(item.qty || 0));
+      stream += amount(367, y, item.unitPrice);
+    }
+    stream += amount(482, y, value);
+    lines.forEach((line, index) => {
+      if (index) y -= continuationHeight;
+      if (y < bottom) nextPage();
+      stream += commandText(100, y, index ? 8 : 9, line);
+    });
+    y -= pitch;
   }
-  y = Math.min(y - 32, 405);
+
+  y = Math.min(y + pitch - 42, 405);
   stream += commandText(354, y, 9, "Sub-Total:", true);
-  stream += commandText(477, y, 9, `$ ${money(sale.subtotal ?? sale.totalBeforeDiscounts ?? sale.total)}`);
+  stream += amount(482, y, sale.subtotal ?? sale.totalBeforeDiscounts ?? sale.total);
   y -= 19;
   if (Number(sale.discountTotal || 0) > 0) {
     stream += commandText(354, y, 9, "Descuentos:");
-    stream += commandText(477, y, 9, `- $ ${money(sale.discountTotal)}`);
+    stream += amount(482, y, -sale.discountTotal);
     y -= 19;
   }
   stream += commandText(354, y, 9, "Neto gravado:");
-  stream += commandText(477, y, 9, `$ ${money(fiscal.net)}`);
+  stream += amount(482, y, fiscal.net);
   y -= 19;
   stream += commandText(354, y, 9, "IVA:");
-  stream += commandText(477, y, 9, `$ ${money(fiscal.vat)}`);
+  stream += amount(482, y, fiscal.vat);
   y -= 25;
   stream += commandText(354, y, 11, "Total:", true);
-  stream += commandText(477, y, 11, `$ ${money(fiscal.total ?? sale.total)}`, true);
+  stream += amount(482, y, fiscal.total ?? sale.total, 11, true);
 
   if (voucherClass === "B") {
     stream += commandText(39, 239, 8, "Régimen de Transparencia Fiscal al Consumidor (Ley 27.743)", true);
@@ -358,28 +289,19 @@ export function buildInvoicePdf({ invoice, env = {} } = {}) {
   }
 
   stream += commandRect(30, 55, 535, 105);
-  const qrModule = 1.15;
-  const qrX = 47;
-  const qrY = 73;
-  stream += "0 g\n";
-  for (let row = 0; row < matrix.length; row += 1) {
-    for (let col = 0; col < matrix[row].length; col += 1) {
-      if (!matrix[row][col]) continue;
-      const x = qrX + col * qrModule;
-      const yy = qrY + (matrix.length - 1 - row) * qrModule;
-      stream += `${x.toFixed(2)} ${yy.toFixed(2)} ${qrModule.toFixed(2)} ${qrModule.toFixed(2)} re f\n`;
-    }
-  }
+  stream += drawQr(matrix, 47, 73, 1.15);
   stream += commandText(133, 130, 10, `CAE N°: ${auth.cae || "-"}`, true);
   stream += commandText(133, 109, 10, `VTO. CAE: ${dmy(auth.caeExpiration)}`, true);
   stream += commandText(133, 73, 7, `Hoja: ${pages.length + 1} de ${pages.length + 1}`);
   stream += commandText(508, 73, 8, "ORIGINAL");
-  if (invoice.fiscalEnvironment !== "production") {
+  if (sample) {
+    stream += commandText(338, 130, 10, "MUESTRA SIN VALIDEZ FISCAL", true);
+    stream += commandText(380, 109, 9, "CAE y QR ficticios");
+  } else if (invoice.fiscalEnvironment !== "production") {
     stream += commandText(235, 93, 8, "HOMOLOGACIÓN - SIN VALIDEZ FISCAL", true);
   }
 
   pushPage();
   const output = assemblePdf(pages);
-  const filename = `${invoice.documentKind === "credit_note" ? "Nota_de_credito" : "Factura"}_${voucherClass || "ARCA"}_${String(auth.pointOfSale || "").padStart(5, "0")}-${String(auth.voucherNumber || "").padStart(8, "0")}.pdf`;
-  return { pdf: output, filename, qrUrl: qr.url };
+  return { pdf: output, filename };
 }
