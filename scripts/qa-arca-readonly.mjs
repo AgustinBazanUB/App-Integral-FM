@@ -11,7 +11,7 @@ const target = ARCA_ENVIRONMENTS.homologation;
 const safeCode = code => /^(?:arca-[a-z-]+|soap:(?:Client|Server)|[A-Z_]+|(?:ns1:)?coe\.alreadyAuthenticated)$/.test(code || "") ? code : "unknown";
 async function probe(env, service) {
   const billing = service === "wsfe";
-  const result = { service, authenticated: false, requestChecked: false };
+  const result = { service, checkedAt: new Date().toISOString(), authenticated: false, requestChecked: false };
   try {
     const ticket = await requestAccessTicket(service, { env, fetchImpl: (url, options) => {
       if (url !== target.wsaaUrl) throw new Error();
@@ -19,6 +19,8 @@ async function probe(env, service) {
     } });
     if (!ticket.token || !ticket.sign || !(ticket.expiresAt.getTime() > Date.now())) throw new Error();
     result.authenticated = true;
+    // Record only the expiration, never the token/signature, so the next probe can wait.
+    result.ticketExpiresAt = ticket.expiresAt.toISOString();
     const fetchImpl = async (url, options) => {
       const body = options.body;
       const allowed = billing
