@@ -44,3 +44,8 @@ export function parseAddressSearch(value) {
   if (!match?.[1] || parts.length > 3 || String(value).length > 150) return null;
   return { line: parts[0], street: match[1], number: match[2], city: parts[1] || "", province: parts[2] || "" };
 }
+
+export function checkoutEstimate(subtotal, method, quote) {
+  const shippingAmount = method === "delivery" ? quote?.amount : 0;
+  return { subtotal, shippingAmount, total: subtotal + (shippingAmount ?? 0) };
+}

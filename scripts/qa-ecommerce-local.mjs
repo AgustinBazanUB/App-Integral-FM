@@ -1,8 +1,13 @@
-// Real application + real local Firebase emulators. No mocked commercial or
-// logistics services; no access to production or fiscal authorization.
+// Local Firebase emulators, synthetic addresses and rates. No external shipping or CAE.
 import { createServer } from "vite";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { randomBytes } from "node:crypto";
+import { parseAddressSearch } from "../src/shared/ecommerceDelivery.mjs";
+import { publicAddressOption, confirmSelectedAddress, quoteSelectedDelivery } from "../netlify/functions/_lib/ecommerce/deliveryQuote.mjs";
+import { loadDeliveryQuoteCart } from "../netlify/functions/_lib/ecommerce/commerceService.mjs";
+const firestorePort = process.env.QA_FIRESTORE_PORT || "8186";
+if (!/^\d{4,5}$/.test(firestorePort)) throw new Error("Puerto local inválido.");
 Object.assign(process.env, {
   CONTEXT: "dev",
   FM_LOCAL_EMULATORS: "true",
@@ -18,11 +23,12 @@ Object.assign(process.env, {
   VITE_PREVIEW_FIREBASE_APP_ID: "1:545036860675:web:c76e458afc8f8f706f7d36",
   VITE_FM_LOCAL_EMULATORS: "true",
   VITE_FM_AUTH_EMULATOR_PORT: "9186",
-  VITE_FM_FIRESTORE_EMULATOR_PORT: "8186",
-  FIRESTORE_EMULATOR_HOST: "127.0.0.1:8186",
+  VITE_FM_FIRESTORE_EMULATOR_PORT: firestorePort,
+  FIRESTORE_EMULATOR_HOST: "127.0.0.1:" + firestorePort,
   FIREBASE_AUTH_EMULATOR_HOST: "127.0.0.1:9186",
   VITE_STOREFRONT_PUBLIC: "true",
   ECOMMERCE_SIMULATED_PAYMENT_ENABLED: "true",
+  ECOMMERCE_DELIVERY_TOKEN_KEY: randomBytes(32).toString("base64url"),
   ECOMMERCE_LOCATION_ID: "qa-lavalle",
   ECOMMERCE_PICKUP_ENABLED: "true",
   ECOMMERCE_DEFAULT_TRANSPORT: "repository",
@@ -79,6 +85,10 @@ async function seed() {
     ).json();
   if (!user.localId)
     throw new Error("No se pudo crear o acceder al usuario local sintético.");
+  const previous = await adminGetDocument("channels/ecommerce");
+  if (previous && previous.data.defaultOrigin?.id !== "qa-lavalle") {
+    throw new Error("Usá otro emulador Firestore para la tienda móvil (QA_FIRESTORE_PORT).");
+  }
   const seeds = {
     [`users/${user.localId}`]: {
       name: "Administración QA",
@@ -159,6 +169,14 @@ async function seed() {
         enabled: true,
         rates: [
           {
+            id: "qa-pba",
+            name: "PBA · tarifa sintética QA",
+            province: "Buenos Aires",
+            postalCodes: ["1900"],
+            amount: 850,
+            arcaVatRate: 21,
+          },
+          {
             id: "qa-caba",
             name: "CABA · tarifa sintética QA",
             province: "CABA",
@@ -174,8 +192,34 @@ async function seed() {
     if (!(await adminGetDocument(target)))
       await adminCommitDocuments([{ type: "create", path: target, data }]);
 }
+// Only the address provider is simulated. Exercise signed options, cart and pricing locally.
+const destinations = [
+  { street: "Calle QA", number: "123", city: "CABA", municipality: "CABA", province: "CABA", postalCode: "1000" },
+  { street: "Calle QA", number: "123", city: "La Plata", municipality: "La Plata", province: "Buenos Aires", postalCode: "1900" },
+  { street: "Calle QA", number: "123", city: "Tigre", municipality: "Tigre", province: "Buenos Aires", postalCode: "1648" },
+];
+async function localDelivery(request) {
+  const { mode, query, items, checkoutReservation, selectionToken } = await request.json();
+  const confirm = async address => address;
+  if (mode === "search") {
+    const search = parseAddressSearch(query);
+    const matches = destinations.filter(d => search?.line.toLowerCase() === (d.street + " " + d.number).toLowerCase()
+      && (!search.city || d.city.toLowerCase() === search.city.toLowerCase()));
+    return Response.json({ ok: true, options: matches.map(address => publicAddressOption(address)) });
+  }
+  if (mode === "address") {
+    return Response.json({ ok: true, address: await confirmSelectedAddress(selectionToken, { confirm }) });
+  }
+  if (mode !== "quote") return Response.json({ ok: false }, { status: 400 });
+  const cart = await loadDeliveryQuoteCart(items, { checkoutReservation });
+  const result = await quoteSelectedDelivery({ ...cart, selectionToken, confirm,
+    quoteCarrier: async () => { throw new Error("Transporte externo bloqueado en QA"); },
+  });
+  return Response.json({ ok: true, ...result });
+}
 await seed();
 const allowed = new Set([
+  "ecommerce-delivery",
   "ecommerce-catalog",
   "ecommerce-checkout",
   "ecommerce-payway",
@@ -210,7 +254,7 @@ const server = await createServer({
               if (size > 65536) throw new Error("Request too large");
               parts.push(chunk);
             }
-            const handler = (
+            const handler = match[1] === "ecommerce-delivery" ? localDelivery : (
               await import(`../netlify/functions/${match[1]}.mjs`)
             ).default;
             const request = new Request(`http://127.0.0.1:5186${req.url}`, {
@@ -247,7 +291,7 @@ console.log(
     url: "http://127.0.0.1:5186",
     firebaseProject: "app-integral-fm-pruebas",
     auth: "127.0.0.1:9186",
-    firestore: "127.0.0.1:8186",
+    firestore: "127.0.0.1:" + firestorePort,
     fiscal: "homologation-plan-only",
     productionWrites: 0,
   }),

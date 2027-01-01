@@ -7,6 +7,7 @@ import PaywayPaymentForm, { paywayRequest } from "../components/PaywayPaymentFor
 import PaywayInvoiceAction from "../components/PaywayInvoiceAction";
 import { consumerThreshold, validConsumerDocument } from "../shared/consumerInvoice.mjs";
 import { normalizeInvoiceEmail } from "../shared/invoiceDelivery.mjs";
+import { checkoutEstimate } from "../shared/ecommerceDelivery.mjs";
 import DeliveryAddressPicker from "../components/DeliveryAddressPicker";
 import { useCart } from "../context/CartContext";
 import { useCommerceCatalog } from "../context/CommerceCatalogContext";
@@ -154,7 +155,8 @@ export default function CheckoutPage() {
     && deliveryRequest?.deliveryRetry === deliveryRetry && deliveryRequest.requestId === draft.requestId ? deliveryRequest : null;
   const quote = delivery?.quote?.expiresAt > Date.now() ? delivery.quote : null;
   const quoting = canQuote && (!delivery || delivery.loading);
-  const shippingAmount = draft.pendingOrder?.shippingAmount ?? quote?.amount;
+  const estimate = checkoutEstimate(knownSubtotal, draft.deliveryMethod, quote);
+  const shippingAmount = draft.pendingOrder?.shippingAmount ?? estimate.shippingAmount;
 
   const fiscalDigits = normalizeCuit(draft.fiscalCuit);
   const lookupCuit = !draft.pendingOrder && draft.billingMode === "fiscal" && isValidCuit(fiscalDigits) ? fiscalDigits : "";
@@ -186,7 +188,7 @@ export default function CheckoutPage() {
   }, [lookupCuit, fiscalRetry]);
   const currentFiscalLookup = lookupCuit && fiscalLookup?.cuit === lookupCuit ? fiscalLookup : null;
   const fiscalBilling = currentFiscalLookup?.billing;
-  const needsDocument = knownSubtotal + (shippingAmount ?? 0) >= consumerThreshold(config.consumerIdThreshold);
+  const needsDocument = (draft.pendingOrder?.total ?? estimate.total) >= consumerThreshold(config.consumerIdThreshold);
   const validDocument = validConsumerDocument(draft.consumerDocType, draft.consumerDocNumber);
   const canBill = draft.billingMode === "consumer_final"
     ? validDocument || (!needsDocument && !draft.consumerDocNumber.trim())
@@ -456,11 +458,6 @@ export default function CheckoutPage() {
     || (draft.deliveryMethod === "delivery" && !quote));
   const navigatingLocked = Boolean(orderResult || paymentBusy || submitState.busy);
   const paymentDisabled = checkoutBlocked || (!draft.pendingOrder && !canBill) || submitState.busy;
-  const estimate = {
-    subtotal: knownSubtotal,
-    shippingAmount: draft.deliveryMethod === "delivery" ? quote?.amount : 0,
-    total: knownSubtotal + (quote?.amount ?? 0),
-  };
 
   return (
     <main id="main-content" className="page-shell checkout-page">
@@ -799,7 +796,7 @@ export default function CheckoutPage() {
             )}
             {shippingAmount != null && draft.deliveryMethod === "delivery" && !hasPendingPrices && (
               <div className="order-summary__total">
-                <span>Total</span><strong>{formatMoney(draft.pendingOrder?.total ?? knownSubtotal + shippingAmount)}</strong>
+                <span>Total</span><strong>{formatMoney(draft.pendingOrder?.total ?? estimate.total)}</strong>
               </div>
             )}
             <p>Precio y disponibilidad se confirman al registrar tu pedido.</p>

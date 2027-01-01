@@ -7,6 +7,7 @@ import {
 } from "../netlify/functions/_lib/firestoreAdminRest.mjs";
 import { localFirebaseEmulator } from "../netlify/functions/_lib/firebaseEmulator.mjs";
 import {
+  loadDeliveryQuoteCart,
   reserveEcommerceCheckout,
   createEcommerceOrder,
 } from "../netlify/functions/_lib/ecommerce/commerceService.mjs";
@@ -14,7 +15,10 @@ import { processPaywayPayment } from "../netlify/functions/_lib/ecommerce/payway
 import { requestPaywayInvoice } from "../netlify/functions/_lib/ecommerce/paywayFiscalService.mjs";
 import { orderHasDocument } from "../netlify/functions/_lib/ecommerce/invoiceDelivery.mjs";
 import { shippingOperation } from "../netlify/functions/_lib/shipping.mjs";
-import { buildInvoicePdf } from "../netlify/functions/_lib/arca/invoicePdf.mjs";
+import orderStatus from "../netlify/functions/ecommerce-order-status.mjs";
+import { prepareEcommerceInvoiceFiscal } from "../netlify/functions/_lib/ecommerce/fiscalService.mjs";
+import { cuitCheckDigit } from "../netlify/functions/_lib/arca/cuit.mjs";
+import { publicAddressOption, quoteSelectedDelivery } from "../netlify/functions/_lib/ecommerce/deliveryQuote.mjs";
 import { summarizeSales } from "../src/modules/locations/domain/saleFacts.js";
 import { webInventory, argentinaSaleDay } from "../src/shared/webInventory.mjs";
 import { webTestSales, applyMetricsSection } from "../src/modules/locations/domain/metricsSections.js";
@@ -22,6 +26,7 @@ const id = () => crypto.randomUUID();
 const project = "app-integral-fm-pruebas";
 const env = {
   CONTEXT: "dev",
+  ECOMMERCE_DELIVERY_TOKEN_KEY: id().replaceAll("-", "") + id().replaceAll("-", ""),
   FM_LOCAL_EMULATORS: "true",
   FIRESTORE_EMULATOR_HOST: process.env.FIRESTORE_EMULATOR_HOST,
   FIREBASE_PROJECT_ID: project,
@@ -49,6 +54,8 @@ const env = {
 };
 const url = localFirebaseEmulator("firestore", env);
 assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
+// The order-status HTTP handler reads process.env, unlike the injected services.
+Object.assign(process.env, env);
 const orig = globalThis.fetch;
 globalThis.fetch = (input, init) => {
   assert.equal(new URL(input).origin, url);
@@ -91,17 +98,22 @@ for (const [path, data] of Object.entries({
 }
 const productId = "qa_" + id(),
   stock = "locationStock/" + origin.id + "/items/" + productId,
+  warehouse = "warehouseStock/qa_deposito/items/" + productId,
   settings = "ecommerceProductSettings/" + productId;
 await commit(
   [
     create("products/" + productId, { name: "Aceite QA", active: true, defaultPrice: 1000, arcaVatRate: 21 }),
     create(stock, { productId, currentStock: 20, price: 1000, active: true }),
+    create(warehouse, { productId, currentStock: 50, active: true }),
     create(settings, { productId, dailyLimit: 6, minimumRemainingStock: 10 }),
   ],
   { env },
 );
 const balance = async () => webInventory(await get(stock), await get(settings));
 const orders = [];
+const receiverBase = "30" + "0".repeat(7) + "1";
+const receiverId = receiverBase + cuitCheckDigit(receiverBase);
+const movements = new Set();
 for (const [route, status] of [
   ["pickup", "rejected"],
   ["pickup", "cancelled"],
@@ -110,7 +122,10 @@ for (const [route, status] of [
   ["pba", "timeout"],
 ]) {
   const rate = rates.find((r) => r.id === route);
+  const isA = route === "caba" && !process.argv.includes("--consumer-caba");
   const body = {
+    billing: isA ? { mode: "fiscal", cuit: receiverId, name: "Receptor QA", address: "Domicilio QA 123", requestedClass: "A" }
+      : { mode: "consumer_final" },
     accessToken: id(),
     requestId: id(),
     items: [{ productId, quantity: 2 }],
@@ -132,6 +147,26 @@ for (const [route, status] of [
   const before = await balance();
   await reserveEcommerceCheckout({ body, env });
   assert.equal((await balance()).available, before.available - 2);
+  if (rate) {
+    const cart = await loadDeliveryQuoteCart(body.items, { env, checkoutReservation: body });
+    const address = { ...body.shipping.address, municipality: body.shipping.address.city };
+    const quoteFor = (dest, promotions = {}) => quoteSelectedDelivery({
+      ...cart, env, promotions, confirm: async selected => selected,
+      selectionToken: publicAddressOption(dest, { env }).selectionToken,
+    });
+    const uncovered = await quoteFor({ ...address, postalCode: "1999" });
+    assert.equal(uncovered.quote, null);
+    assert.equal(uncovered.status.code, "ecommerce-delivery-amba-unpriced");
+    await assert.rejects(createEcommerceOrder({ body: { ...body, checkoutReservation: true }, env }),
+      { code: "ecommerce-delivery-quote-required" });
+    assert.equal((await balance()).reserved, 2);
+    const { quote } = await quoteFor(address);
+    assert.equal(quote.amount, rate.amount);
+    assert.equal(quote.rateId, rate.id);
+    const promo = await quoteFor(address, { [productId]: { name: "QA", active: true, freeShippingAmba: true } });
+    assert.equal(promo.quote.amount, 0);
+    body.shipping.quoteToken = quote.quoteToken;
+  }
   const { order } = await createEcommerceOrder({ body: { ...body, checkoutReservation: true }, env });
   assert.equal(order.total, 2000 + (rate?.amount || 0));
   let calls = 0,
@@ -192,13 +227,32 @@ for (const [route, status] of [
   assert.equal(paid.paymentEnvironment, "sandbox");
   assert.equal((await balance()).physical, before.physical);
   assert.equal((await balance()).sold, before.sold + 2);
-  let issues = 0;
+  let issues = 0, verifications = 0, reconciliations = 0, fiscal, delayed;
+  assert.equal(paid.shippingAmount, rate?.amount || 0);
+  if (rate) {
+    assert.equal(paid.shipping.address.province, rate.province);
+    assert.equal(paid.shipping.address.postalCode, rate.postalCodes[0]);
+  }
   const invoice = async () =>
     requestPaywayInvoice({
       orderId: order.id,
       order: await get(op),
       env,
       checkReadiness: () => {},
+      prepare: async options => {
+        const prepared = await prepareEcommerceInvoiceFiscal({
+          ...options,
+          getTaxpayerFn: async cuit => {
+            assert.ok(isA && cuit === receiverId);
+            return { found: true, keyStatus: "ACTIVO", taxes: [{ id: 30, status: "AC" }] };
+          },
+        });
+        fiscal = prepared.fiscal;
+        assert.equal(fiscal.caeRequested, false);
+        assert.equal(fiscal.total, order.total);
+        assert.equal(fiscal.voucherClass, isA ? "A" : "B");
+        return prepared;
+      },
       authorize: async ({ invoiceId }) => {
         issues++;
         const path = "invoices/" + invoiceId,
@@ -207,30 +261,60 @@ for (const [route, status] of [
         assert.equal(draft.saleSnapshot.total, order.total);
         const authorization = {
           cae: "12345678901234",
-          voucherClass: "B",
-          voucherType: 6,
+          voucherClass: fiscal.voucherClass,
+          voucherType: fiscal.voucherType,
           pointOfSale: 3,
           voucherNumber: orders.length + 1,
-          fiscal: { total: order.total },
+          fiscal: { total: fiscal.total, net: fiscal.net, vat: fiscal.vat },
           authorizedAt: new Date(),
           receiverDocument: draft.receiverSnapshot,
         };
+        if (route === "caba") {
+          // The remote double accepted the invoice but its response was lost.
+          delayed = { invoiceId, authorization };
+          await update(path, { status: "reconciling" });
+          return { status: "reconciling" };
+        }
         await update(path, { status: "authorized", authorization });
         return { status: "authorized" };
       },
+      reconcile: async ({ invoiceId }) => {
+        reconciliations++;
+        assert.equal(invoiceId, delayed.invoiceId);
+        await update("invoices/" + invoiceId, { status: "authorized", authorization: delayed.authorization });
+        return { status: "authorized" };
+      },
       verify: async ({ invoiceId }) => {
+        verifications++;
         await update("invoices/" + invoiceId, { verification: { matched: true } });
         return { matched: true };
       },
     });
+  if (route === "caba") assert.equal((await invoice()).documentAvailable, false);
   for (let i = 0; i < 2; i++) assert.equal((await invoice()).documentAvailable, true);
+  assert.equal(reconciliations, route === "caba" ? 1 : 0);
   assert.equal(issues, 1);
+  assert.equal(verifications, 1);
   const billed = await get(op),
     doc = await get("invoices/" + billed.invoiceId);
   assert.equal(orderHasDocument(billed, doc), true);
   assert.equal(orderHasDocument(billed, { ...doc, sourceId: "otro" }), false);
-  const { pdf } = buildInvoicePdf({ invoice: doc, env });
-  assert.equal(Buffer.from(pdf).subarray(0, 4).toString(), "%PDF");
+  assert.ok(doc.issuerCuit === env.ARCA_ISSUER_CUIT);
+  assert.equal(doc.receiverSnapshot.documentType, isA ? 80 : 99);
+  const download = accessToken => orderStatus(new Request(url + "/order-status", {
+    method: "POST", body: JSON.stringify({ mode: "document", orderId: order.id, accessToken }),
+  }), { ip: "192.0.2." + (orders.length + 1) });
+  assert.equal((await download(id())).status, 403);
+  const response = await download(body.accessToken);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("content-type"), "application/pdf");
+  const pdf = Buffer.from(await response.arrayBuffer()).toString("latin1");
+  const printedTotal = order.total.toLocaleString("es-AR", { minimumFractionDigits: 2 });
+  for (const expected of ["%PDF", "$ " + printedTotal, "HOMOLOGACIÓN - SIN VALIDEZ FISCAL", env.ARCA_ISSUER_LEGAL_NAME,
+    isA ? "Código 01" : "Código 06", isA ? "Receptor QA" : "CONSUMIDOR FINAL"]) {
+    assert.ok(pdf.includes(expected), "Falta " + expected);
+  }
   const ship = (mode, extra = {}) =>
     shippingOperation({
       session,
@@ -276,6 +360,8 @@ for (const [route, status] of [
   assert.equal(shipment.total, done.total);
   assert.equal(shipment.stockCommitState, "committed");
   assert.equal(shipment.stockMovementIds.length, 1);
+  movements.add(shipment.stockMovementIds[0]);
+  assert.equal((await get(warehouse)).currentStock, 50);
   const qty = done.items.reduce((sum, item) => sum + item.quantity, 0);
   assert.equal(qty, 2);
   assert.equal(
@@ -305,12 +391,13 @@ for (const [route, status] of [
     calls,
     blockedClosures: 3,
     incidentResolved: true,
-    pdfGenerated: true,
+    invoiceClass: fiscal.voucherClass, privatePdf: true, verifications, reconciliations,
     after,
   });
 }
 const sales = (await list("sales")).filter((s) => orders.includes(s.orderId));
 assert.equal(sales.length, 3);
+assert.equal(movements.size, 3);
 assert.equal(new Set(sales.map((sale) => sale.orderId)).size, 3);
 const report = webTestSales([...sales, ...sales]);
 assert.equal(report.length, 3);
