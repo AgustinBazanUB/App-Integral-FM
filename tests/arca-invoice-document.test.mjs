@@ -1,3 +1,4 @@
+import { requestsThermalPrint } from "../src/shared/arcaSourceType.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -176,4 +177,73 @@ test("syncInvoiceToSale persiste el vínculo fiscal en la venta", async () => {
   assert.equal(patched.data.fiscalInvoice.voucherClass, "B");
   assert.equal(patched.data.fiscalInvoice.voucherNumber, 320);
   assert.equal(patched.data.fiscalInvoice.verificationMatched, true);
+});
+
+for (const voucherClass of ["A", "B"]) {
+  test("Factura " + voucherClass + " conserva diez productos, descuento y CAE en A4 y 58 mm", () => {
+    const example = structuredClone(invoice);
+    example.authorization.voucherClass = voucherClass;
+    example.authorization.voucherType = voucherClass === "A" ? 1 : 6;
+    if (voucherClass === "A") {
+      example.receiverSnapshot = { name: "Ejemplo S.A.", vatConditionId: 1, documentType: 80, documentNumber: "30000000015" };
+      example.authorization.receiverDocument = example.receiverSnapshot;
+    }
+    example.saleSnapshot.items = Array.from({ length: 10 }, (_, index) => ({
+      productId: String(index), name: "Producto " + index + " en presentación familiar de 500 gramos",
+      qty: 1, unitPrice: 110, subtotal: 110,
+    }));
+    example.saleSnapshot.subtotal = 1100;
+    example.saleSnapshot.discountTotal = 100;
+    example.saleSnapshot.discounts = [{ name: "Promo", amountApplied: 100 }];
+    example.productFiscalSnapshot = example.saleSnapshot.items.map(({ productId }) => ({ productId, arcaVatRate: 21 }));
+    const env = { ...issuerEnv, ARCA_ISSUER_LEGAL_NAME: "EMPRESA DE PRUEBA SOCIEDAD ANONIMA" };
+    const a4 = buildInvoicePdf({ invoice: example, env });
+    const roll = buildInvoicePdf({ invoice: example, env, print58: true });
+    assert.equal(a4.qrUrl, roll.qrUrl);
+    assert.match(a4.pdf.toString("latin1"), /MediaBox \[0 0 595 842\]/);
+    assert.match(a4.pdf.toString("latin1"), /499 740 51 57 re W n/);
+    const thermal = roll.pdf.toString("latin1");
+    const [, width, height] = thermal.match(/MediaBox \[0 0 ([\d.]+) (\d+)\]/);
+    assert.ok(Math.abs(Number(width) * 25.4 / 72 - 58) < 0.001);
+    assert.ok(Number(height) > 500);
+    for (const output of [a4, roll]) {
+      const text = output.pdf.toString("latin1");
+      assert.match(text, /\/Count 1\b/);
+      assert.match(text, /Descuento: Promo/);
+      assert.match(text, /CAE N°: 12345678901234/);
+      assert.doesNotMatch(text, /ficticios|MUESTRA/);
+      assert.equal(text.includes("IVA contenido") || text.includes("IVA Contenido"), voucherClass === "B");
+      for (let i = 0; i < 10; i++) assert.equal(text.split("Producto " + i).length, 2);
+    }
+  });
+}
+
+test("58 mm se limita a la impresión explícita de Gestión y mantiene los controles fiscales", () => {
+  const request = { mode: "pdf", disposition: "inline", print58: true };
+  assert.equal(requestsThermalPrint(request), true);
+  for (const patch of [{ mode: "email" }, { disposition: "attachment" }, { print58: undefined }, { print58: "true" }]) {
+    assert.equal(requestsThermalPrint({ ...request, ...patch }), false);
+  }
+  const generate = patch => buildInvoicePdf({ invoice: { ...invoice, ...patch }, env: issuerEnv, print58: true });
+  for (const patch of [{ sourceType: "ecommerce" }, { documentKind: "credit_note" }]) {
+    assert.match(generate(patch).pdf.toString("latin1"), /MediaBox \[0 0 595 842\]/);
+  }
+  assert.match(generate({ sourceType: "seller_sale" }).filename, /^Ticket_58mm/);
+  assert.throws(() => generate({ verification: { matched: false } }), { code: "arca-pdf-invoice-not-verified" });
+  assert.throws(() => generate({ status: "pending" }), { code: "arca-pdf-invoice-not-authorized" });
+});
+
+test("Los detalles extensos continúan con columnas y el total y el QR cierran una sola vez", () => {
+  const sample = structuredClone(invoice);
+  sample.saleSnapshot.items = Array.from({ length: 35 }, (_, index) => ({
+    productId: String(index), name: "Detalle-" + index + " " + "W".repeat(75), qty: 1, unitPrice: 10, subtotal: 10,
+  }));
+  const pdf = buildInvoicePdf({ invoice: sample, env: issuerEnv }).pdf.toString("latin1");
+  const count = Number(pdf.match(/\/Count (\d+)/)[1]);
+  assert.ok(count > 1);
+  assert.equal(pdf.split("(Cantidad)").length - 1, count);
+  assert.equal(pdf.split("(Total:)").length - 1, 1);
+  assert.equal(pdf.split("CAE N°:").length - 1, 1);
+  assert.match(pdf, /Detalle-34\)/);
+  assert.ok(pdf.includes("Hoja: " + count + " de " + count));
 });

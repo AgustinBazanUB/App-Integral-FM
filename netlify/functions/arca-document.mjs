@@ -1,3 +1,4 @@
+import { requestsThermalPrint } from "../../src/shared/arcaSourceType.mjs";
 import { safeFiscalError } from "../../src/shared/fiscalRecovery.mjs";
 import { requireFirebaseActiveProfile } from "./_lib/firebaseAuth.mjs";
 import { adminGetDocument } from "./_lib/firestoreAdminRest.mjs";
@@ -188,6 +189,7 @@ export default async function handler(request) {
 
     const { pdf, filename } = buildInvoicePdf({
       invoice,
+      print58: requestsThermalPrint(body),
       env: process.env,
     });
     if (mode === "email") {

@@ -1,3 +1,4 @@
+import { supportsThermalInvoice } from "../../shared/arcaSourceType.mjs";
 import { useEffect, useState } from "react";
 import { Button } from "../../design-system";
 import ArcaInvoiceEmailDialog from "./ArcaInvoiceEmailDialog";
@@ -55,37 +56,32 @@ export default function ArcaInvoicePrintAction({
     return () => { active = false; };
   }, [saleId, sourceType, resolvedInvoiceId, initialInvoice?.id, initialInvoice?.pdf?.ready]);
 
+  const creditNote = invoiceState.invoice?.documentKind === "credit_note";
+  const print58 = supportsThermalInvoice(sourceType, invoiceState.invoice?.documentKind);
   const openPdf = async () => {
     if (printing || downloading || !isArcaInvoicePrintable(invoiceState.invoice)) return;
     setPrinting(true);
     setPrintError("");
     const printWindow = window.open("about:blank", "_blank");
-    if (printWindow) {
-      printWindow.opener = null;
-      printWindow.document.title = "Preparando factura";
-      printWindow.document.body.textContent = "Preparando el PDF seguro para imprimir…";
+    if (!printWindow) {
+      setPrintError("Permití ventanas emergentes para abrir la impresión.");
+      setPrinting(false);
+      return;
     }
+    printWindow.opener = null;
+    printWindow.document.title = "Preparando factura";
+    printWindow.document.body.textContent = "Preparando el PDF seguro para imprimir…";
 
     try {
-      const { blob, filename } = await fetchArcaInvoicePdf({
+      const { blob } = await fetchArcaInvoicePdf({
         saleId,
+        print58,
         sourceType,
         invoiceId: resolvedInvoiceId || invoiceState.invoice?.id,
         disposition: "inline",
       });
       const pdfUrl = URL.createObjectURL(blob);
-      if (printWindow && !printWindow.closed) {
-        printWindow.location.replace(pdfUrl);
-      } else {
-        const link = document.createElement("a");
-        link.href = pdfUrl;
-        link.download = filename || "Factura_ARCA.pdf";
-        link.rel = "noopener";
-        document.body.append(link);
-        link.click();
-        link.remove();
-        setPrintError("El navegador bloqueó la pestaña nueva; descargamos el PDF para que puedas abrirlo e imprimirlo.");
-      }
+      if (!printWindow.closed) printWindow.location.replace(pdfUrl);
       window.setTimeout(() => URL.revokeObjectURL(pdfUrl), 5 * 60 * 1000);
     } catch (error) {
       if (printWindow && !printWindow.closed) printWindow.close();
@@ -123,17 +119,16 @@ export default function ArcaInvoicePrintAction({
   if (!invoiceState.invoice) return null;
 
   const printable = isArcaInvoicePrintable(invoiceState.invoice);
-  const creditNote = invoiceState.invoice.documentKind === "credit_note";
   return (
     <div className="fm-arca-print-action" aria-live="polite">
       {printable ? (
         <>
           <div className="fm-arca-delivery-buttons">
             <Button variant="secondary" icon="Download" loading={downloading} disabled={printing} onClick={downloadPdf}>Descargar PDF</Button>
-            <Button variant="secondary" icon="Printer" loading={printing} disabled={downloading} onClick={openPdf}>{creditNote ? "Imprimir nota de crédito" : "Imprimir factura"}</Button>
+            <Button variant="secondary" icon="Printer" loading={printing} disabled={downloading} onClick={openPdf}>{creditNote ? "Imprimir nota de crédito" : print58 ? "Imprimir 58 mm" : "Imprimir factura"}</Button>
             <Button variant="secondary" icon="Mail" onClick={() => setEmailOpen(true)}>Enviar por mail</Button>
           </div>
-          {showHint ? <small>PDF con CAE y código QR. Para imprimir, abrí el PDF y usá el ícono de la impresora o Ctrl+P.</small> : null}
+          {showHint ? <small>{print58 ? "En el visor usá Ctrl+P, papel de 58 mm y tamaño real (100 %). Descarga y correo usan A4." : "Para imprimir el PDF A4, usá el ícono de la impresora o Ctrl+P."}</small> : null}
           <ArcaInvoiceEmailDialog open={emailOpen} onClose={() => setEmailOpen(false)}
             saleId={saleId} sourceType={sourceType} invoiceId={resolvedInvoiceId || invoiceState.invoice?.id} invoice={invoiceState.invoice} />
         </>

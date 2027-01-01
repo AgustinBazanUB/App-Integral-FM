@@ -3,6 +3,9 @@
   publish = "dist"
 
 # Esta configuración también se aplica a los Deploy Previews para probar la app completa.
+[context.deploy-preview]
+  command = "npm run build && node scripts/build-invoice-samples.mjs"
+
 [build.environment]
   NODE_VERSION = "20"
   # Configuración pública de ARCA: sus valores aparecen intencionalmente en código y docs.
@@ -19,6 +22,9 @@
 
 [functions]
   included_files = ["netlify/functions/_lib/olivia/skills/**"]
+
+[functions.arca-document]
+  included_files = ["public/images/flor-mia/logo-flor-mia.svg"]
 
 [[redirects]]
   from = "/*"
