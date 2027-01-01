@@ -1,6 +1,7 @@
 import { safeFiscalError } from "../../src/shared/fiscalRecovery.mjs";
 import { requireFirebaseAdmin } from "./_lib/firebaseAuth.mjs";
 import { getTaxpayer } from "./_lib/arca/registry.mjs";
+import { formatCuit } from "./_lib/arca/cuit.mjs";
 import { inferReceiverVatCondition } from "./_lib/arca/receiver.mjs";
 import { arcaEnvironment, arcaSafeStatus, assertArcaCredentialPairReady, loadArcaPublicConfig } from "./_lib/arca/config.mjs";
 import {
@@ -38,6 +39,33 @@ async function preflightStage(name, operation) {
   }
 }
 
+export function serverStatus(data) {
+  return [data.appServer, data.dbServer, data.authServer]
+    .every(value => String(value).toUpperCase() === "OK") ? "ok" : "error";
+}
+
+// A successful dummy says nothing about the right to represent this issuer.
+export async function checkRegistryIssuer(env, lookup = getTaxpayer) {
+  if (arcaEnvironment(env).id !== "homologation") {
+    throw Object.assign(new Error("Sólo homologación."), { code: "homologation-only" });
+  }
+  try {
+    const { issuerCuit } = loadArcaPublicConfig(env, { requirePointOfSale: false });
+    const result = await lookup(issuerCuit, { env });
+    const active = result.found === true && result.keyStatus === "ACTIVO";
+    return {
+      status: active ? "ok" : "error",
+      data: { found: result.found === true, active },
+      error: active ? null : { code: "arca-issuer-not-active", message: "El padrón no confirmó al emisor activo." },
+    };
+  } catch (error) {
+    const code = ["soap:Server", "soap:Client"].includes(error.code) ? error.code : safeError(error).code;
+    return { status: "error", data: null, error: {
+      code, message: "No se pudo comprobar el emisor. Revisá el ticket de padrón y la representación en WSASS.",
+    } };
+  }
+}
+
 async function runDiagnostics() {
   const environment = arcaEnvironment(process.env).id;
   if (environment !== "homologation") {
@@ -47,12 +75,14 @@ async function runDiagnostics() {
     throw error;
   }
 
-  const config = loadArcaPublicConfig(process.env);
+  const configuration = arcaSafeStatus(process.env);
+  const config = loadArcaPublicConfig(process.env, { requirePointOfSale: configuration.pointOfSaleConfigured });
   const diagnostics = {
     environment,
-    configuration: arcaSafeStatus(process.env),
+    configuration,
     wsfe: { status: "pending", data: null, error: null },
     pointOfSale: { status: "pending", data: null, error: null },
+    registryIssuer: { status: "pending", data: null, error: null },
     registry: { status: "pending", data: null, error: null },
     firebaseAdmin: {
       oauth: { status: "pending", error: null },
@@ -62,7 +92,7 @@ async function runDiagnostics() {
 
   try {
     diagnostics.wsfe.data = await wsfeDummy({ env: process.env });
-    diagnostics.wsfe.status = "ok";
+    diagnostics.wsfe.status = serverStatus(diagnostics.wsfe.data);
   } catch (error) {
     diagnostics.wsfe.status = "error";
     diagnostics.wsfe.error = safeError(error);
@@ -71,18 +101,23 @@ async function runDiagnostics() {
   try {
     const points = await getPointsOfSale({ env: process.env });
     diagnostics.pointOfSale.data = {
-      selected: config.pointOfSale,
-      found: points.points.some((point) => point.number === config.pointOfSale),
+      selected: config.pointOfSale || null,
+      found: !points.errors.length && points.points.some((point) => point.number === config.pointOfSale
+        && point.blocked !== "S" && (!point.dropDate || point.dropDate === "NULL")),
       returned: points.points.map((point) => point.number),
       errors: points.errors,
     };
     diagnostics.pointOfSale.status = diagnostics.pointOfSale.data.found ? "ok" : "error";
     if (!diagnostics.pointOfSale.data.found) {
       diagnostics.pointOfSale.error = {
-        code: "arca-point-of-sale-not-found",
+        code: points.errors.length ? "arca-wsfe-query-error" : "arca-point-of-sale-not-found",
         status: null,
         causeCode: null,
-        message: `ARCA no devolvió el punto de venta configurado (${config.pointOfSale}).`,
+        message: points.errors.length
+          ? `WSFE devolvió el código ${points.errors[0].code}. Verificá el ticket de WSFE y la representación del emisor.`
+          : !config.pointOfSale
+            ? `Falta elegir punto de venta. ARCA devolvió ${points.points.map(p => p.number).join(", ") || "ninguno"}.`
+            : `ARCA no devolvió el punto de venta ${config.pointOfSale} como habilitado.`,
       };
     }
   } catch (error) {
@@ -98,11 +133,13 @@ async function runDiagnostics() {
       authServer: registry.authServer,
       endpoint: registry.endpoint?.includes("afip.gov.ar") ? "official-legacy" : "arca-current",
     };
-    diagnostics.registry.status = "ok";
+    diagnostics.registry.status = serverStatus(diagnostics.registry.data);
   } catch (error) {
     diagnostics.registry.status = "error";
     diagnostics.registry.error = safeError(error);
   }
+
+  diagnostics.registryIssuer = await checkRegistryIssuer(process.env);
 
   try {
     await firebaseAdminAccessToken({ env: process.env, forceRefresh: true });
@@ -129,6 +166,7 @@ async function runDiagnostics() {
     diagnostics.wsfe.status,
     diagnostics.pointOfSale.status,
     diagnostics.registry.status,
+    diagnostics.registryIssuer.status,
     diagnostics.firebaseAdmin.oauth.status,
     diagnostics.firebaseAdmin.firestoreRead.status,
   ].every((status) => status === "ok");
@@ -146,7 +184,20 @@ export default async function handler(request) {
     if (body?.mode === "status") {
       return json({
         ok: true,
-        status: arcaSafeStatus(process.env),
+        status: {
+          ...arcaSafeStatus(process.env),
+          // Only the authenticated admin status response includes printable details.
+          issuer: {
+            cuit: formatCuit(process.env.ARCA_ISSUER_CUIT || ""),
+            legalName: process.env.ARCA_ISSUER_LEGAL_NAME || "",
+            fiscalAddress: process.env.ARCA_ISSUER_FISCAL_ADDRESS || "",
+            commercialAddress: process.env.ARCA_ISSUER_COMMERCIAL_ADDRESS || "",
+            grossIncome: process.env.ARCA_ISSUER_GROSS_INCOME || "",
+            activityStart: process.env.ARCA_ISSUER_ACTIVITY_START || "",
+            vatCondition: process.env.ARCA_ISSUER_VAT_CONDITION || "",
+            pointOfSale: process.env.ARCA_POINT_OF_SALE || "",
+          },
+        },
       });
     }
 

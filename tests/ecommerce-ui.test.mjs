@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 
+import { checkoutEstimate } from "../src/shared/ecommerceDelivery.mjs";
+
 const read = (path) => readFile(new URL(path, import.meta.url), "utf8");
 
 test("carrito persistido conserva sólo productId y quantity", async () => {
@@ -72,4 +74,15 @@ test("simulación Etapa 6 exige capability backend, admin y advertencia fiscal e
   assert.match(endpoint, /requireFirebaseAdmin/);
   assert.match(endpoint, /provider: "simulation"/);
   assert.doesNotMatch(checkout + service, /VITE_.*SIMULATED_PAYMENT/);
+});
+
+test("al cambiar envío por retiro el flete previo no integra el total de Payway ni el umbral fiscal", () => {
+  for (const amount of [500, 850, 0]) {
+    const quote = { amount };
+    assert.deepEqual(checkoutEstimate(2000, "delivery", quote),
+      { subtotal: 2000, shippingAmount: amount, total: 2000 + amount });
+    assert.deepEqual(checkoutEstimate(2000, "pickup", quote),
+      { subtotal: 2000, shippingAmount: 0, total: 2000 });
+  }
+  assert.equal(checkoutEstimate(2000, "delivery", null).shippingAmount, undefined);
 });

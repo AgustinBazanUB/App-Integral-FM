@@ -409,6 +409,8 @@ export default function SettingsPage() {
   const arcaOperational = arcaState.result?.ok === true;
   const pointOfSale = arcaState.result?.pointOfSale?.data;
   const fiscalConfig = arcaState.result?.configuration || arcaConfigState.result || {};
+  const issuer = arcaConfigState.result?.issuer;
+  const issuerReviewed = arcaConfigState.result?.issuerConfigured && arcaConfigState.result?.legalNameMatches;
   const caeEnabled = fiscalConfig.caeHomologationEnabled === true;
   const productionEnvironment = fiscalConfig.environment === "production";
   const productionPreflightReady = (
@@ -471,6 +473,34 @@ export default function SettingsPage() {
           ))}
         </div>
       </Panel>
+      {isAdmin && issuer && (
+        <Panel
+          title="Emisor de Gestión y tienda"
+          description="Datos configurados para las nuevas facturas. La autorización del certificado y del punto de venta se verifica en ARCA."
+        >
+          <div className="fm-settings-list">
+            <div>
+              <div>
+                <strong>{issuer.legalName || "Razón social pendiente"}</strong>
+                <span>CUIT {issuer.cuit || "pendiente"}</span>
+              </div>
+              <Badge tone={issuerReviewed ? "success" : "warning"}>
+                {issuerReviewed ? "Identidad coincidente" : "Revisar identidad"}
+              </Badge>
+            </div>
+            {[
+              ["Domicilio fiscal", issuer.fiscalAddress],
+              ["Domicilio comercial", issuer.commercialAddress],
+              ["Ingresos Brutos", issuer.grossIncome],
+              ["Inicio de actividades", issuer.activityStart],
+              ["Condición de IVA", issuer.vatCondition === "responsable_inscripto" ? "Responsable inscripto" : issuer.vatCondition],
+              ["Punto de venta", issuer.pointOfSale],
+            ].map(([label, value]) => (
+              <div key={label}><div><strong>{label}</strong><span>{value || "Pendiente"}</span></div></div>
+            ))}
+          </div>
+        </Panel>
+      )}
       {isAdmin && !productionEnvironment ? (
         <Panel
           title="Diagnóstico ARCA"
@@ -497,7 +527,7 @@ export default function SettingsPage() {
 
               <div>
                 <div>
-                  <strong>WSFE</strong>
+                  <strong>WSFE · disponibilidad</strong>
                   <span>{stageMessage(
                     arcaState.result.wsfe,
                     arcaState.result.wsfe?.data
@@ -523,7 +553,7 @@ export default function SettingsPage() {
 
               <div>
                 <div>
-                  <strong>Padrón</strong>
+                  <strong>Padrón · disponibilidad</strong>
                   <span>{stageMessage(
                     arcaState.result.registry,
                     arcaState.result.registry?.data
@@ -532,6 +562,15 @@ export default function SettingsPage() {
                   )}</span>
                 </div>
                 {stageBadge(arcaState.result.registry)}
+              </div>
+
+              <div>
+                <div>
+                  <strong>Padrón · consulta del emisor</strong>
+                  <span>{stageMessage(arcaState.result.registryIssuer,
+                    arcaState.result.registryIssuer?.data?.active ? "Emisor activo confirmado en homologación" : "Sin confirmar")}</span>
+                </div>
+                {stageBadge(arcaState.result.registryIssuer)}
               </div>
 
               <div>

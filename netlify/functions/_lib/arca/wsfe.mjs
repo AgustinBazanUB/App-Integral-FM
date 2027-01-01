@@ -46,7 +46,7 @@ async function wsfeCall(operation, payloadBuilder, {
   env = process.env,
   fetchImpl = fetch,
 } = {}) {
-  const config = loadArcaPublicConfig(env);
+  const config = loadArcaPublicConfig(env, { requirePointOfSale: operation !== "FEParamGetPtosVenta" });
   const ticket = await requestAccessTicket("wsfe", { env, fetchImpl });
   const body = envelope(operation, `${authXml({ ...ticket, issuerCuit: config.issuerCuit })}${payloadBuilder(config)}`);
   const xml = await soapRequest({
